@@ -80,6 +80,16 @@ Custom method, headers and JSON data:
 
 When running interactively, `curlie` provides pretty-printed output for json. To force pretty-printed output, pass `--pretty`.
 
+For server-sent events or other streaming responses, pass curl's
+`--no-buffer` (short form: `-N`) to see data as it arrives:
+
+```sh
+curlie --no-buffer https://example.com/events
+```
+
+Curlie formats output as it receives it, but curl can still buffer the
+response before passing it to Curlie.
+
 ## Build
 
 Build with [goreleaser](https://goreleaser.com) to test that all platforms compile properly.
@@ -97,7 +107,7 @@ goreleaser build --clean --snapshot --single-target
 ## Differences with httpie
 
 * Like `curl` but unlike `httpie`, headers are written on `stderr` instead of `stdout`.
-* Output is not buffered, all the formatting is done on the fly so you can easily debug streamed data.
+* Output formatting is done on the fly. Use `--no-buffer` to turn off curl's output buffering.
 * Use the `--curl` option to print executed curl command.
 
 ## License
