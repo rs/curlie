@@ -80,6 +80,17 @@ Custom method, headers and JSON data:
 
 When running interactively, `curlie` provides pretty-printed output for json. To force pretty-printed output, pass `--pretty`.
 
+### Send form-encoded data
+
+Curlie can add `Content-Type: application/json` to requests made with `-d`,
+even when the body is already form-encoded. Set the content type explicitly
+when posting a form body with `-d`:
+
+```sh
+curlie -H 'Content-Type: application/x-www-form-urlencoded' \
+  -d 'foo=bar' https://example.com/form
+```
+
 ## Build
 
 Build with [goreleaser](https://goreleaser.com) to test that all platforms compile properly.
