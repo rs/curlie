@@ -33,10 +33,9 @@ func main() {
 	stdoutFd := int(os.Stdout.Fd())
 	stderrFd := int(os.Stderr.Fd())
 
-	// Setting Console mode on windows to allow color output, By default scheme is DefaultColorScheme
-	// But in case of any error, it is set to ColorScheme{}.
+	// A nonempty NO_COLOR disables generated colors without disabling formatting.
 	scheme := formatter.DefaultColorScheme
-	if err := setupWindowsConsole(stdoutFd); err != nil {
+	if os.Getenv("NO_COLOR") != "" || setupWindowsConsole(stdoutFd) != nil {
 		scheme = formatter.ColorScheme{}
 	}
 	var stdout io.Writer = os.Stdout
