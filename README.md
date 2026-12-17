@@ -80,6 +80,26 @@ Custom method, headers and JSON data:
 
 When running interactively, `curlie` provides pretty-printed output for json. To force pretty-printed output, pass `--pretty`.
 
+### Set default curl options
+
+Curlie uses curl, so curl's default config applies to Curlie too. For example,
+to make HTTP errors produce a nonzero exit status, add this line to your
+`.curlrc` where curl looks for it:
+
+```text
+fail
+```
+
+To keep this setting separate from plain curl, put it in another file and pass
+that file explicitly:
+
+```sh
+curlie --config ./curlie.conf https://example.com/
+```
+
+Use `--fail-with-body` on the command line (or `fail-with-body` instead of
+`fail` in the config) if you want to retain the response body on HTTP errors.
+
 ## Build
 
 Build with [goreleaser](https://goreleaser.com) to test that all platforms compile properly.
