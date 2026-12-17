@@ -80,6 +80,11 @@ Custom method, headers and JSON data:
 
 When running interactively, `curlie` provides pretty-printed output for json. To force pretty-printed output, pass `--pretty`.
 
+Curlie's URL and request shortcuts are intended for HTTP and HTTPS. Use
+`curl` directly for other protocols, such as IMAPS (`imaps://`) and POP3
+(`pop3://`). Curlie applies HTTP-oriented request handling even when
+the underlying `curl` supports the URL's protocol.
+
 ## Build
 
 Build with [goreleaser](https://goreleaser.com) to test that all platforms compile properly.
