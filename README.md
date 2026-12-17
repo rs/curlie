@@ -99,6 +99,10 @@ goreleaser build --clean --snapshot --single-target
 * Like `curl` but unlike `httpie`, headers are written on `stderr` instead of `stdout`.
 * Output is not buffered, all the formatting is done on the fly so you can easily debug streamed data.
 * Use the `--curl` option to print executed curl command.
+* Curlie sends `Accept: application/json, */*` if you don't supply an
+  `Accept` header. For a server that uses content negotiation, set the media
+  type explicitly (for example, `curlie https://example.com/ 'Accept:text/html'`)
+  or use `-H 'Accept: */*'` to request curl's usual default.
 
 ## License
 
