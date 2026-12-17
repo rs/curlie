@@ -80,6 +80,19 @@ Custom method, headers and JSON data:
 
 When running interactively, `curlie` provides pretty-printed output for json. To force pretty-printed output, pass `--pretty`.
 
+### Keep curl timing output separate from the response
+
+By default curl's `--write-out` appends its text to stdout. If you pipe a
+JSON response to another command, put `%{stderr}` at the start of the format
+so the timing output does not become part of the response body:
+
+```sh
+curlie --write-out '%{stderr}time_total: %{time_total}s\n' GET https://example.com
+```
+
+The timing is written to stderr, which curlie also uses for response headers
+when it shows them. Omit `--pretty` when the next command needs raw JSON.
+
 ## Build
 
 Build with [goreleaser](https://goreleaser.com) to test that all platforms compile properly.
