@@ -156,7 +156,8 @@ func main() {
 				status = ws.ExitStatus()
 			}
 		default:
-			fmt.Fprint(stderr, err)
+			fmt.Fprintln(stderr, err)
+			status = 1
 		}
 	}
 	os.Exit(status)
