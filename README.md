@@ -80,6 +80,14 @@ Custom method, headers and JSON data:
 
 When running interactively, `curlie` provides pretty-printed output for json. To force pretty-printed output, pass `--pretty`.
 
+To page a JSON response without losing colors, ask Curlie to format the piped output and let `less` display the color codes:
+
+```sh
+curlie --pretty https://api.github.com/repos/rs/curlie | less -R
+```
+
+The pipe sends the response body to `less`; headers still go to stderr. This scrolls one response; it does not fetch additional API pages.
+
 ## Build
 
 Build with [goreleaser](https://goreleaser.com) to test that all platforms compile properly.
