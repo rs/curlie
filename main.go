@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -58,17 +59,7 @@ func main() {
 		opts = append(opts, "-s", "-S")
 	}
 
-	// Change default method based on binary name.
-	switch os.Args[0] {
-	case "post", "put", "delete":
-		if !opts.Has("X") && !opts.Has("request") {
-			opts = append(opts, "-X", os.Args[0])
-		}
-	case "head":
-		if !opts.Has("I") && !opts.Has("head") {
-			opts = append(opts, "-I")
-		}
-	}
+	opts = defaultMethodForName(os.Args[0], opts)
 
 	if opts.Has("h") || opts.Has("help") {
 		stdout = &formatter.HelpAdapter{Out: stdout, CmdName: os.Args[0]}
@@ -170,4 +161,17 @@ func headerSupplied(opts args.Opts, header string) bool {
 		}
 	}
 	return false
+}
+
+func defaultMethodForName(name string, opts args.Opts) args.Opts {
+	if opts.Has("X") || opts.Has("request") || opts.Has("I") || opts.Has("head") {
+		return opts
+	}
+	switch name := strings.TrimSuffix(filepath.Base(name), ".exe"); name {
+	case "post", "put", "delete":
+		return append(opts, "-X", strings.ToUpper(name))
+	case "head":
+		return append(opts, "-I")
+	}
+	return opts
 }
