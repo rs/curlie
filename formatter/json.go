@@ -21,6 +21,19 @@ type JSON struct {
 
 var indent = []byte(`    `)
 
+// maxIndentLevel bounds the indentation emitted for deeply nested JSON.
+// Without a bound, every structural byte copies an indent string
+// proportional to the nesting depth, so formatting a small but deeply
+// nested body produces quadratic output. Levels deeper than this share
+// the maximum indent; the JSON content and structure are unaffected.
+const maxIndentLevel = 100
+
+// indentLevel returns the number of indent units to emit for the current
+// nesting depth, capped at maxIndentLevel.
+func (j *JSON) indentLevel() int {
+	return min(j.level, maxIndentLevel)
+}
+
 func (j *JSON) Write(p []byte) (n int, err error) {
 	if !j.inited && len(p) > 0 {
 		// Only JSON object are supported.
@@ -68,13 +81,13 @@ func (j *JSON) Write(p []byte) (n int, err error) {
 		case '{', '[':
 			j.isValue = false
 			j.level++
-			cp = append(append(append(cp, cs.Default...), b, '\n'), bytes.Repeat(indent, j.level)...)
+			cp = append(append(append(cp, cs.Default...), b, '\n'), bytes.Repeat(indent, j.indentLevel())...)
 		case '}', ']':
 			j.level--
 			if j.level < 0 {
 				j.level = 0
 			}
-			cp = append(append(append(append(cp, '\n'), bytes.Repeat(indent, j.level)...), cs.Default...), b)
+			cp = append(append(append(append(cp, '\n'), bytes.Repeat(indent, j.indentLevel())...), cs.Default...), b)
 			if (p[0] != '}' && p[0] != ']') && j.level == 0 {
 				// Add a return after the outer closing brace.
 				// If cs is zero that means color is disabled, so only append '\n'
@@ -91,7 +104,7 @@ func (j *JSON) Write(p []byte) (n int, err error) {
 			cp = append(append(cp, cs.Default...), b, ' ')
 		case ',':
 			j.isValue = false
-			cp = append(append(append(cp, cs.Default...), b, '\n'), bytes.Repeat(indent, j.level)...)
+			cp = append(append(append(cp, cs.Default...), b, '\n'), bytes.Repeat(indent, j.indentLevel())...)
 		default:
 			if j.last == ':' {
 				switch b {
