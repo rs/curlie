@@ -6,7 +6,7 @@ import (
 )
 
 // JSON is a writer that formats/colorizes JSON without decoding it.
-// If the stream of bytes does not start with {, the formatting is disabled.
+// Formatting is disabled unless the stream starts with { or [.
 type JSON struct {
 	Out       io.Writer
 	Scheme    ColorScheme
@@ -23,7 +23,6 @@ var indent = []byte(`    `)
 
 func (j *JSON) Write(p []byte) (n int, err error) {
 	if !j.inited && len(p) > 0 {
-		// Only JSON object are supported.
 		j.disabled = (p[0] != '{' && p[0] != '[')
 		j.inited = true
 	}
@@ -48,11 +47,12 @@ func (j *JSON) Write(p []byte) (n int, err error) {
 				if j.isValue {
 					c = cs.Value
 				}
-				cp = append(append(cp, c...), b)
+				cp = append(cp, c...)
 			case b:
 				j.lastQuote = 0
-				cp = append(cp, b)
 			}
+			// A quote that doesn't match the opening quote is part of the string.
+			cp = append(cp, b)
 			continue
 		default:
 			if j.lastQuote != 0 {
