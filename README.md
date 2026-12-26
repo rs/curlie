@@ -78,7 +78,7 @@ Custom method, headers and JSON data:
 
 ![Custom PUT request with headers and JSON data example](doc/put.png)
 
-When running interactively, `curlie` provides pretty-printed output for json. To force pretty-printed output, pass `--pretty`.
+When running interactively, `curlie` pretty-prints JSON, preserving apostrophes in keys and string values. To force pretty-printed output, pass `--pretty`.
 
 ## Build
 
