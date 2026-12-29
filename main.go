@@ -99,7 +99,7 @@ func main() {
 			// If data is provided via -d, read it from there for the verbose mode.
 			// XXX handle the @filename case.
 			inputWriter.Write([]byte(data))
-		} else if !term.IsTerminal(stdinFd) {
+		} else if !isForm && !term.IsTerminal(stdinFd) {
 			// If something is piped in to the command, tell curl to use it as input.
 			opts = append(opts, "-d@-")
 			// Tee the stdin to the buffer used show the posted data in verbose mode.
