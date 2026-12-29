@@ -93,7 +93,7 @@ curlie -H 'Content-Type: application/x-www-form-urlencoded' \
 
 ### Piping and streaming responses
 
-Curlie pretty-prints JSON in the terminal. Omit `--pretty` when piping raw JSON to another command. To page a response in color, use `--pretty` to force formatting and `less -R` to display the colors:
+Curlie pretty-prints JSON in the terminal, preserving apostrophes in keys and string values. Omit `--pretty` when piping raw JSON to another command. To page a response in color, use `--pretty` to force formatting and `less -R` to display the colors:
 
 ```sh
 curlie --pretty https://api.github.com/repos/rs/curlie | less -R
