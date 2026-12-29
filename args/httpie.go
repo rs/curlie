@@ -2,7 +2,6 @@ package args
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/url"
 	"strings"
 )
@@ -82,10 +81,9 @@ func normalizeURL(u string) string {
 		}
 		noScheme = true
 	}
-	println(u)
 	pu, err := url.Parse(u)
 	if err != nil {
-		fmt.Print(err)
+		// Let curl report the invalid URL.
 		return u
 	}
 	if pu.Host == ":" {
