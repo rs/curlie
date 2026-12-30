@@ -1,7 +1,6 @@
 package formatter
 
 import (
-	"bytes"
 	"io"
 )
 
@@ -20,6 +19,16 @@ type JSON struct {
 }
 
 var indent = []byte(`    `)
+
+// Stop pretty-printing deeper than this so pathological nesting stays O(n).
+const maxIndentLevel = 64
+
+func appendIndent(dst []byte, level int) []byte {
+	for i := 0; i < level; i++ {
+		dst = append(dst, indent...)
+	}
+	return dst
+}
 
 func (j *JSON) Write(p []byte) (n int, err error) {
 	if !j.inited && len(p) > 0 {
@@ -68,13 +77,21 @@ func (j *JSON) Write(p []byte) (n int, err error) {
 		case '{', '[':
 			j.isValue = false
 			j.level++
-			cp = append(append(append(cp, cs.Default...), b, '\n'), bytes.Repeat(indent, j.level)...)
+			cp = append(append(cp, cs.Default...), b)
+			if j.level <= maxIndentLevel {
+				cp = append(cp, '\n')
+				cp = appendIndent(cp, j.level)
+			}
 		case '}', ']':
+			if j.level <= maxIndentLevel {
+				cp = append(cp, '\n')
+				cp = appendIndent(cp, j.level-1)
+			}
 			j.level--
 			if j.level < 0 {
 				j.level = 0
 			}
-			cp = append(append(append(append(cp, '\n'), bytes.Repeat(indent, j.level)...), cs.Default...), b)
+			cp = append(append(cp, cs.Default...), b)
 			if (p[0] != '}' && p[0] != ']') && j.level == 0 {
 				// Add a return after the outer closing brace.
 				// If cs is zero that means color is disabled, so only append '\n'
@@ -91,7 +108,11 @@ func (j *JSON) Write(p []byte) (n int, err error) {
 			cp = append(append(cp, cs.Default...), b, ' ')
 		case ',':
 			j.isValue = false
-			cp = append(append(append(cp, cs.Default...), b, '\n'), bytes.Repeat(indent, j.level)...)
+			cp = append(append(cp, cs.Default...), b)
+			if j.level <= maxIndentLevel {
+				cp = append(cp, '\n')
+				cp = appendIndent(cp, j.level)
+			}
 		default:
 			if j.last == ':' {
 				switch b {
