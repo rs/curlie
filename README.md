@@ -70,6 +70,8 @@ Synopsis:
 curlie [CURL_OPTIONS...] [METHOD] URL [ITEM [ITEM]]
 ```
 
+Curlie's URL and request shortcuts assume HTTP or HTTPS. For other protocols such as IMAPS (`imaps://`) and POP3 (`pop3://`), use `curl` directly.
+
 Simple GET:
 
 ![Simple GET request example](doc/get.png)
@@ -78,15 +80,54 @@ Custom method, headers and JSON data:
 
 ![Custom PUT request with headers and JSON data example](doc/put.png)
 
-When running interactively, `curlie` pretty-prints JSON, preserving apostrophes in keys and string values. To force pretty-printed output, pass `--pretty`.
+### Request headers
 
-To page a JSON response without losing colors, ask Curlie to format the piped output and let `less` display the color codes:
+Curlie adds `Accept: application/json, */*` unless you supply an `Accept` header on the command line. If the server uses content negotiation, request a specific format with `curlie https://example.com/ 'Accept:text/html'` or use `-H 'Accept: */*'` for curl's usual default.
+
+Curlie can add `Content-Type: application/json` even when you pass form-encoded data with `-d`. Set the content type explicitly for forms:
+
+```sh
+curlie -H 'Content-Type: application/x-www-form-urlencoded' \
+  -d 'foo=bar' https://example.com/form
+```
+
+### Piping and streaming responses
+
+Curlie pretty-prints JSON in the terminal, preserving apostrophes in keys and string values. Omit `--pretty` when piping raw JSON to another command. To page a response in color, use `--pretty` to force formatting and `less -R` to display the colors:
 
 ```sh
 curlie --pretty https://api.github.com/repos/rs/curlie | less -R
 ```
 
 The pipe sends the response body to `less`; headers still go to stderr. This scrolls one response; it does not fetch additional API pages.
+
+By default, curl writes `--write-out` text to `stdout` after the response body. Start the format with `%{stderr}` to send timing information to `stderr` and pipe only the body:
+
+```sh
+curlie --write-out '%{stderr}time_total: %{time_total}s\n' GET https://example.com
+```
+
+Curlie formats data as it arrives, but curl can buffer it first. For server-sent events and other streams, disable curl's output buffering with `--no-buffer` (`-N`):
+
+```sh
+curlie --no-buffer https://example.com/events
+```
+
+### Default curl options
+
+Curlie runs `curl`, so your `.curlrc` settings apply to both commands. To return a nonzero exit status on HTTP errors and discard the response body, add this line to `.curlrc`:
+
+```text
+fail
+```
+
+To keep the body, use `fail-with-body` instead of `fail`, or pass `--fail-with-body` on the command line without setting `fail`.
+
+To apply a setting only to selected requests, put it in a separate file and load it alongside curl's defaults:
+
+```sh
+curlie --config ./curlie.conf https://example.com/
+```
 
 ## Build
 
@@ -105,7 +146,7 @@ goreleaser build --clean --snapshot --single-target
 ## Differences with httpie
 
 * Like `curl` but unlike `httpie`, headers are written on `stderr` instead of `stdout`.
-* Output is not buffered, all the formatting is done on the fly so you can easily debug streamed data.
+* Output formatting is done on the fly. Use `--no-buffer` to turn off curl's output buffering.
 * Use the `--curl` option to print executed curl command.
 
 ## License
