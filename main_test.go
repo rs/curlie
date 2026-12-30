@@ -65,6 +65,8 @@ func TestHeaderSupplied(t *testing.T) {
 		{"explicit value", "-H", "Accept: text/html", true},
 		{"suppressed header", "-H", "Accept:", true},
 		{"explicit empty value", "-H", "Accept;", true},
+		{"semicolon with trailing space", "-H", "Accept; ", true},
+		{"semicolon with trailing tab", "--header", "Accept;\t", true},
 		{"case-insensitive empty value", "--header", "aCcEpT;", true},
 		{"similarly named header", "-H", "Accept-Encoding;", false},
 		{"bare name", "--header", "Accept", false},

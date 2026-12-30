@@ -158,8 +158,8 @@ func headerSupplied(opts args.Opts, header string) bool {
 	header = strings.ToLower(header)
 	for _, h := range append(opts.Vals("H"), opts.Vals("header")...) {
 		h = strings.ToLower(h)
-		// curl uses a trailing semicolon to send an explicitly empty header.
-		if strings.HasPrefix(h, header+":") || h == header+";" {
+		// curl sends "Name;" as an empty header and suppresses it with trailing whitespace.
+		if strings.HasPrefix(h, header+":") || strings.TrimRight(h, " \t") == header+";" {
 			return true
 		}
 	}
