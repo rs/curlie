@@ -157,7 +157,9 @@ func main() {
 func headerSupplied(opts args.Opts, header string) bool {
 	header = strings.ToLower(header)
 	for _, h := range append(opts.Vals("H"), opts.Vals("header")...) {
-		if strings.HasPrefix(strings.ToLower(h), header+":") {
+		h = strings.ToLower(h)
+		// curl sends "Name;" as an empty header and suppresses it with trailing whitespace.
+		if strings.HasPrefix(h, header+":") || strings.TrimRight(h, " \t") == header+";" {
 			return true
 		}
 	}

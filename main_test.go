@@ -54,3 +54,27 @@ func TestDefaultMethodForName(t *testing.T) {
 		}
 	}
 }
+
+func TestHeaderSupplied(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		option string
+		value  string
+		want   bool
+	}{
+		{"explicit value", "-H", "Accept: text/html", true},
+		{"suppressed header", "-H", "Accept:", true},
+		{"explicit empty value", "-H", "Accept;", true},
+		{"semicolon with trailing space", "-H", "Accept; ", true},
+		{"semicolon with trailing tab", "--header", "Accept;\t", true},
+		{"case-insensitive empty value", "--header", "aCcEpT;", true},
+		{"similarly named header", "-H", "Accept-Encoding;", false},
+		{"bare name", "--header", "Accept", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := headerSupplied(args.Opts{tt.option, tt.value}, "Accept"); got != tt.want {
+				t.Errorf("headerSupplied(%q, %q) = %t, want %t", tt.option, tt.value, got, tt.want)
+			}
+		})
+	}
+}
