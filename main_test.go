@@ -1,15 +1,25 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/rs/curlie/args"
+	"github.com/rs/curlie/formatter"
 )
 
 func TestMissingCurl(t *testing.T) {
@@ -76,5 +86,529 @@ func TestHeaderSupplied(t *testing.T) {
 				t.Errorf("headerSupplied(%q, %q) = %t, want %t", tt.option, tt.value, got, tt.want)
 			}
 		})
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+var ansiCSIRegexp = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+func requireCurl(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl not found in PATH")
+	}
+}
+
+func TestRunHeadersAlwaysPrecedeJSONBody(t *testing.T) {
+	requireCurl(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("X-Custom-Header", "test-value")
+		_, _ = io.WriteString(w, `{"issuer":"https://example.com","authorization_endpoint":"https://example.com/oauth/authorize","scopes_supported":["read","write"],"resource_indicators_supported":true,"mcp_authorization_spec_version":"2025-06-18"}`)
+	}))
+	defer srv.Close()
+
+	for i := 0; i < 20; i++ {
+		var combined syncBuffer
+		status := run(
+			[]string{"curlie", srv.URL},
+			strings.NewReader(""),
+			&combined, &combined,
+			true, true, true,
+			formatter.DefaultColorScheme,
+		)
+		if status != 0 {
+			t.Fatalf("iter %d: run status = %d, output:\n%s", i, status, combined.String())
+		}
+
+		raw := combined.String()
+		stripped := ansiCSIRegexp.ReplaceAllString(raw, "")
+		if strings.ContainsRune(stripped, '\x1b') {
+			t.Fatalf("iter %d: split ANSI escape sequence in output:\n%q", i, raw)
+		}
+
+		hdrStatusIdx := strings.Index(stripped, "HTTP/1.1 200 OK")
+		hdrCustomIdx := strings.Index(stripped, "X-Custom-Header: test-value")
+		bodyStartIdx := strings.Index(stripped, "{\n")
+		bodyEndIdx := strings.Index(stripped, `"mcp_authorization_spec_version"`)
+		if hdrStatusIdx == -1 || hdrCustomIdx == -1 || bodyStartIdx == -1 || bodyEndIdx == -1 {
+			t.Fatalf("iter %d: missing expected sections:\n%s", i, stripped)
+		}
+		if !(hdrStatusIdx < hdrCustomIdx && hdrCustomIdx < bodyStartIdx && bodyStartIdx < bodyEndIdx) {
+			t.Fatalf("iter %d: headers did not precede body:\n%s", i, stripped)
+		}
+	}
+}
+
+func TestRunRedirectsHeadersBeforeBody(t *testing.T) {
+	requireCurl(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/final", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Final-Header", "arrived")
+		_, _ = io.WriteString(w, `{"redirected":true}`)
+	}))
+	defer srv.Close()
+
+	var combined syncBuffer
+	status := run(
+		[]string{"curlie", "-L", srv.URL + "/redirect"},
+		strings.NewReader(""),
+		&combined, &combined,
+		true, true, true,
+		formatter.DefaultColorScheme,
+	)
+	if status != 0 {
+		t.Fatalf("status = %d, output:\n%s", status, combined.String())
+	}
+
+	stripped := ansiCSIRegexp.ReplaceAllString(combined.String(), "")
+	idx302 := strings.Index(stripped, "HTTP/1.1 302 Found")
+	idx200 := strings.Index(stripped, "HTTP/1.1 200 OK")
+	idxFinalHdr := strings.Index(stripped, "X-Final-Header: arrived")
+	idxBody := strings.Index(stripped, `"redirected"`)
+	if idx302 == -1 || idx200 == -1 || idxFinalHdr == -1 || idxBody == -1 {
+		t.Fatalf("missing expected output sections:\n%s", stripped)
+	}
+	if !(idx302 < idx200 && idx200 < idxFinalHdr && idxFinalHdr < idxBody) {
+		t.Fatalf("redirect headers and final headers must both precede body:\n%s", stripped)
+	}
+}
+
+func TestRun100ContinueHeadersBeforeBody(t *testing.T) {
+	requireCurl(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		buf := make([]byte, 4096)
+		_, _ = conn.Read(buf)
+		_, _ = io.WriteString(conn, "HTTP/1.1 100 Continue\r\n\r\n")
+		_, _ = conn.Read(buf)
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}")
+	}()
+
+	var combined syncBuffer
+	status := run(
+		[]string{"curlie", "-H", "Expect: 100-continue", "-d", `{"a":1}`, "http://" + ln.Addr().String() + "/"},
+		strings.NewReader(""),
+		&combined, &combined,
+		true, true, true,
+		formatter.DefaultColorScheme,
+	)
+	<-done
+	if status != 0 {
+		t.Fatalf("status = %d, output:\n%s", status, combined.String())
+	}
+
+	stripped := ansiCSIRegexp.ReplaceAllString(combined.String(), "")
+	idx100 := strings.Index(stripped, "HTTP/1.1 100 Continue")
+	idx200 := strings.Index(stripped, "HTTP/1.1 200 OK")
+	idxBody := strings.Index(stripped, `"ok"`)
+	if idx100 == -1 || idx200 == -1 || idxBody == -1 {
+		t.Fatalf("missing expected sections:\n%s", stripped)
+	}
+	if !(idx100 < idx200 && idx200 < idxBody) {
+		t.Fatalf("100 Continue and 200 OK headers must precede body:\n%s", stripped)
+	}
+}
+
+func TestRunEmptyBody(t *testing.T) {
+	requireCurl(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	var stdout, stderr syncBuffer
+	status := run(
+		[]string{"curlie", srv.URL},
+		strings.NewReader(""),
+		&stdout, &stderr,
+		true, true, true,
+		formatter.ColorScheme{},
+	)
+	if status != 0 {
+		t.Fatalf("status = %d, stderr:\n%s", status, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "HTTP/1.1 204 No Content") {
+		t.Fatalf("expected 204 header on stderr, got %q", stderr.String())
+	}
+	if stdout.String() != "" {
+		t.Fatalf("expected empty stdout for 204, got %q", stdout.String())
+	}
+}
+
+func TestRunLargeStreamingBody(t *testing.T) {
+	requireCurl(t)
+	payload := strings.Repeat("a", 1500*1024)
+	body := fmt.Sprintf(`{"data":%q}`, payload)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+
+	var combined syncBuffer
+	status := run(
+		[]string{"curlie", srv.URL},
+		strings.NewReader(""),
+		&combined, &combined,
+		true, false, true, // raw stdout, terminal stderr
+		formatter.ColorScheme{},
+	)
+	if status != 0 {
+		t.Fatalf("status = %d, output len=%d", status, len(combined.String()))
+	}
+
+	got := combined.String()
+	hdrIdx := strings.Index(got, "HTTP/1.1 200 OK")
+	bodyIdx := strings.Index(got, body)
+	if hdrIdx == -1 || bodyIdx == -1 {
+		t.Fatalf("missing headers or full body (len=%d)", len(got))
+	}
+	if hdrIdx >= bodyIdx {
+		t.Fatalf("headers (%d) must precede body (%d)", hdrIdx, bodyIdx)
+	}
+}
+
+func assertStreamsBeforeCompletion(t *testing.T, buildArgv func(url string) []string, firstChunk, firstMarker string, stdoutIsTerm, stderrIsTerm bool, scheme formatter.ColorScheme) (string, string) {
+	t.Helper()
+	firstEventReceived := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseServer := func() {
+		releaseOnce.Do(func() {
+			close(firstEventReceived)
+		})
+	}
+	defer releaseServer()
+
+	const secondChunk = "data: event-1\n\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, firstChunk)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		select {
+		case <-firstEventReceived:
+		case <-r.Context().Done():
+			return
+		case <-time.After(5 * time.Second):
+			return
+		}
+		_, _ = io.WriteString(w, secondChunk)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	var stderr syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- run(
+			buildArgv(srv.URL),
+			strings.NewReader(""),
+			pw, &stderr,
+			true, stdoutIsTerm, stderrIsTerm,
+			scheme,
+		)
+		_ = pw.Close()
+	}()
+
+	type readChunk struct {
+		data string
+		err  error
+	}
+	chunks := make(chan readChunk, 16)
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := pr.Read(buf)
+			if n > 0 {
+				chunks <- readChunk{data: string(buf[:n])}
+			}
+			if err != nil {
+				chunks <- readChunk{err: err}
+				return
+			}
+		}
+	}()
+
+	var out strings.Builder
+	signaled := false
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+
+readLoop:
+	for {
+		select {
+		case ch := <-chunks:
+			if ch.data != "" {
+				out.WriteString(ch.data)
+				if !signaled && strings.Contains(out.String(), firstMarker) {
+					signaled = true
+					releaseServer()
+				}
+			}
+			if ch.err == io.EOF {
+				break readLoop
+			}
+			if ch.err != nil {
+				t.Fatal(ch.err)
+			}
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for streamed response (signaled=%t, outLen=%d, stderr=%q)", signaled, out.Len(), stderr.String())
+		}
+	}
+
+	if !signaled {
+		t.Fatalf("first body chunk never arrived before server closed; outLen=%d, stderr=%q", out.Len(), stderr.String())
+	}
+
+	var status int
+	select {
+	case status = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for run() to return")
+	}
+	if status != 0 {
+		t.Fatalf("status = %d, stderr:\n%s", status, stderr.String())
+	}
+	if !strings.Contains(out.String(), secondChunk) {
+		t.Fatalf("missing second chunk %q in stdout (len=%d)", secondChunk, out.Len())
+	}
+	return out.String(), stderr.String()
+}
+
+func TestRunNoBufferStreaming(t *testing.T) {
+	requireCurl(t)
+	_, stderrOut := assertStreamsBeforeCompletion(
+		t,
+		func(url string) []string { return []string{"curlie", "-N", url} },
+		"data: event-0\n\n",
+		"data: event-0",
+		true, true,
+		formatter.DefaultColorScheme,
+	)
+	strippedErr := ansiCSIRegexp.ReplaceAllString(stderrOut, "")
+	if !strings.Contains(strippedErr, "HTTP/1.1 200 OK") {
+		t.Fatalf("expected headers on stderr, got %q", strippedErr)
+	}
+}
+
+func TestRunStreamingNegatedVerbose(t *testing.T) {
+	requireCurl(t)
+	// Exceed curl's stdio pipe buffer (while staying well under OutputSync's 1 MiB cap)
+	// so curl flushes the first chunk without -N while keeping the connection open.
+	firstChunk := "data: event-0 " + strings.Repeat("a", 16*1024) + "\n\n"
+	_, stderrOut := assertStreamsBeforeCompletion(
+		t,
+		func(url string) []string { return []string{"curlie", "-v", "--no-verbose", url} },
+		firstChunk,
+		"data: event-0 ",
+		false, false,
+		formatter.ColorScheme{},
+	)
+	if stderrOut != "" {
+		t.Fatalf("expected empty stderr with -v --no-verbose, got %q", stderrOut)
+	}
+}
+
+func TestRunStreamingCurlConfigNoVerbose(t *testing.T) {
+	requireCurl(t)
+	t.Run("with_config_no_buffer", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "curl.cfg")
+		if err := os.WriteFile(cfgPath, []byte("no-verbose\nno-buffer\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, stderrOut := assertStreamsBeforeCompletion(
+			t,
+			func(url string) []string { return []string{"curlie", "-v", "-K", cfgPath, url} },
+			"data: event-0\n\n",
+			"data: event-0",
+			false, false,
+			formatter.ColorScheme{},
+		)
+		if stderrOut != "" {
+			t.Fatalf("expected empty stderr with -K no-verbose config, got %q", stderrOut)
+		}
+	})
+
+	t.Run("without_no_buffer", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "curl.cfg")
+		if err := os.WriteFile(cfgPath, []byte("no-verbose\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		firstChunk := "data: event-0 " + strings.Repeat("c", 16*1024) + "\n\n"
+		_, stderrOut := assertStreamsBeforeCompletion(
+			t,
+			func(url string) []string { return []string{"curlie", "-v", "-K", cfgPath, url} },
+			firstChunk,
+			"data: event-0 ",
+			false, false,
+			formatter.ColorScheme{},
+		)
+		if stderrOut != "" {
+			t.Fatalf("expected empty stderr with -K no-verbose config, got %q", stderrOut)
+		}
+	})
+}
+
+func TestRunStreamingVerboseHeadersStillStream(t *testing.T) {
+	requireCurl(t)
+	firstChunk := "data: event-0 " + strings.Repeat("b", 16*1024) + "\n\n"
+	_, stderrOut := assertStreamsBeforeCompletion(
+		t,
+		func(url string) []string { return []string{"curlie", "-v", url} },
+		firstChunk,
+		"data: event-0 ",
+		false, false,
+		formatter.ColorScheme{},
+	)
+	if !strings.Contains(stderrOut, "HTTP/1.1 200 OK") {
+		t.Fatalf("expected verbose headers on stderr, got %q", stderrOut)
+	}
+}
+
+func TestRunSilentMode(t *testing.T) {
+	requireCurl(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"quiet":true}`)
+	}))
+	defer srv.Close()
+
+	var stdout, stderr syncBuffer
+	status := run(
+		[]string{"curlie", "-s", srv.URL},
+		strings.NewReader(""),
+		&stdout, &stderr,
+		true, true, true,
+		formatter.ColorScheme{},
+	)
+	if status != 0 {
+		t.Fatalf("status = %d, stderr:\n%s", status, stderr.String())
+	}
+	if stderr.String() != "" {
+		t.Fatalf("expected empty stderr in silent mode, got %q", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"quiet": true`) {
+		t.Fatalf("expected formatted JSON on stdout, got %q", stdout.String())
+	}
+}
+
+func TestRunCurlErrorWithoutHeaders(t *testing.T) {
+	requireCurl(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	var stdout, stderr syncBuffer
+	status := run(
+		[]string{"curlie", "http://" + closedAddr + "/"},
+		strings.NewReader(""),
+		&stdout, &stderr,
+		true, true, true,
+		formatter.ColorScheme{},
+	)
+	if status == 0 {
+		t.Fatalf("expected non-zero exit status on connection refused")
+	}
+	if !strings.Contains(stderr.String(), "curl:") {
+		t.Fatalf("expected curl error diagnostic on stderr, got %q", stderr.String())
+	}
+	if stdout.String() != "" {
+		t.Fatalf("expected empty stdout on connection refused, got %q", stdout.String())
+	}
+}
+
+func TestRunNextMultiTransferOrdering(t *testing.T) {
+	requireCurl(t)
+	// Keep payloads above curl's stdio pipe buffer while well below OutputSync's 1 MiB cap.
+	pad := strings.Repeat("x", 16*1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/one":
+			w.Header().Set("X-Transfer", "one")
+			fmt.Fprintf(w, `{"transfer":"first","pad":%q}`, pad)
+		case "/two":
+			w.Header().Set("X-Transfer", "two")
+			fmt.Fprintf(w, `{"transfer":"second","pad":%q}`, pad)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	for i := 0; i < 20; i++ {
+		var combined syncBuffer
+		status := run(
+			[]string{"curlie", "-v", "--url", srv.URL + "/one", "--next", "--url", srv.URL + "/two"},
+			strings.NewReader(""),
+			&combined, &combined,
+			true, true, true,
+			formatter.DefaultColorScheme,
+		)
+		if status != 0 {
+			t.Fatalf("iter %d: status = %d, output len=%d", i, status, len(combined.String()))
+		}
+
+		raw := combined.String()
+		stripped := ansiCSIRegexp.ReplaceAllString(raw, "")
+		if strings.ContainsRune(stripped, '\x1b') {
+			t.Fatalf("iter %d: split ANSI escape sequence in output", i)
+		}
+
+		idxH1 := strings.Index(stripped, "X-Transfer: one")
+		idxB1 := strings.Index(stripped, `"first"`)
+		idxH2 := strings.Index(stripped, "X-Transfer: two")
+		idxB2 := strings.Index(stripped, `"second"`)
+		if idxH1 == -1 || idxB1 == -1 || idxH2 == -1 || idxB2 == -1 {
+			t.Fatalf("iter %d: missing expected sections (H1=%d B1=%d H2=%d B2=%d)", i, idxH1, idxB1, idxH2, idxB2)
+		}
+		if !(idxH1 < idxB1 && idxH2 < idxB2 && idxH1 < idxH2 && idxB1 < idxB2) {
+			t.Fatalf("iter %d: multi-transfer ordering violated (H1=%d B1=%d H2=%d B2=%d)",
+				i, idxH1, idxB1, idxH2, idxB2)
+		}
 	}
 }

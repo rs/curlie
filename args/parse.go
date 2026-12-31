@@ -1,6 +1,7 @@
 package args
 
 import (
+	"slices"
 	"sort"
 	"strings"
 )
@@ -25,6 +26,49 @@ func (opts Opts) index(opt string) int {
 // Has returns true if opt flag is in opts.
 func (opts Opts) Has(opt string) bool {
 	return opts.index(opt) != -1
+}
+
+// Bool reports whether a boolean curl option is enabled by scanning flags in
+// order with last-flag-wins semantics. Arguments consumed as values by
+// preceding options are skipped.
+func (opts Opts) Bool(on, off []string) bool {
+	enabled := false
+	for i := 0; i < len(opts); i++ {
+		o := opts[i]
+		if o == "--" {
+			break
+		}
+		if len(o) < 2 || o[0] != '-' {
+			continue
+		}
+		if o[1] == '-' {
+			name := o[2:]
+			if slices.Contains(on, name) {
+				enabled = true
+			} else if slices.Contains(off, name) {
+				enabled = false
+			}
+			if longHasValue(name) && i+1 < len(opts) {
+				i++
+			}
+			continue
+		}
+		for j := 1; j < len(o); j++ {
+			name := o[j : j+1]
+			if slices.Contains(on, name) {
+				enabled = true
+			} else if slices.Contains(off, name) {
+				enabled = false
+			}
+			if strings.IndexByte(curlShortValues, o[j]) != -1 {
+				if j == len(o)-1 && i+1 < len(opts) {
+					i++
+				}
+				break
+			}
+		}
+	}
+	return enabled
 }
 
 // Val return the value of the first occurrence of opt.
@@ -73,7 +117,6 @@ func Parse(argv Opts) (opts Opts) {
 		argv.Remove("form")
 	}
 	args := []string{}
-	sort.Strings(curlLongValues)
 	more := true
 	for i := 1; i < len(argv); i++ {
 		arg := argv[i]
