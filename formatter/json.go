@@ -40,12 +40,24 @@ func (j *JSON) Write(p []byte) (n int, err error) {
 	}
 	cs := j.Scheme
 	cp := j.buf
+loop:
 	for i := 0; i < len(p); i++ {
 		b := p[i]
 		if j.last == '\\' {
 			cp = append(cp, b)
 			j.last = b
 			continue
+		}
+		if j.level == 0 && b != '{' && b != '[' {
+			switch b {
+			case ' ', '\t', '\r', '\n':
+				continue
+			default:
+				// Stop formatting once non-JSON trailing text (e.g. curl --write-out) begins.
+				j.disabled = true
+				cp = append(cp, p[i:]...)
+				break loop
+			}
 		}
 		switch b {
 		case '\'', '"':
