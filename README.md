@@ -80,6 +80,12 @@ Custom method, headers and JSON data:
 
 ![Custom PUT request with headers and JSON data example](doc/put.png)
 
+Multipart form with a file upload (as in HTTPie, `field=value` is sent as a literal string and `field@path` uploads a file; append `;type=mime` to set its content type):
+
+```sh
+curlie --form POST example.com name=John avatar@./photo.png
+```
+
 ### Request headers
 
 Curlie adds `Accept: application/json, */*` unless you supply an `Accept` header on the command line. If the server uses content negotiation, request a specific format with `curlie https://example.com/ 'Accept:text/html'` or use `-H 'Accept: */*'` for curl's usual default.
