@@ -67,16 +67,21 @@ func (opts *Opts) Remove(opt string) bool {
 
 // Parse converts an HTTPie like argv into a list of curl options.
 func Parse(argv Opts) (opts Opts) {
-	isForm := argv.Has("F") || argv.Has("form")
-	if isForm {
-		argv.Remove("F")
-		argv.Remove("form")
-	}
+	isForm := false
 	args := []string{}
 	sort.Strings(curlLongValues)
 	more := true
 	for i := 1; i < len(argv); i++ {
 		arg := argv[i]
+		if arg == "-F" || arg == "--form" {
+			isForm = true
+			// curl syntax: the next argument is the form part.
+			if i+1 < len(argv) && isFormPart(argv[i+1]) {
+				opts = append(opts, "-F", argv[i+1])
+				i++
+			}
+			continue
+		}
 		if !more || len(arg) < 2 || arg[0] != '-' {
 			args = append(args, arg)
 			continue
@@ -120,6 +125,13 @@ func Parse(argv Opts) (opts Opts) {
 		opts = append(opts, parseFancyArgs(args, postMode)...)
 	}
 	return
+}
+
+// isFormPart reports whether arg is a curl "name=content" form part rather
+// than a method or URL following -F used as a switch.
+func isFormPart(arg string) bool {
+	i := strings.IndexByte(arg, '=')
+	return i > 0 && !strings.ContainsAny(arg[:i], ":/?#")
 }
 
 func longHasValue(arg string) bool {

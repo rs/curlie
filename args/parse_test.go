@@ -28,6 +28,20 @@ func TestParseHead(t *testing.T) {
 	parseAndCompare(t, []string{"curlie", "head", "example.com"}, expected)
 }
 
+func TestParseCurlForm(t *testing.T) {
+	expected := []string{"-F", "file=@a.txt", "-F", "note=hi", "example.com"}
+	for _, flag := range []string{"-F", "--form"} {
+		parseAndCompare(t, []string{"curlie", flag, "file=@a.txt", flag, "note=hi", "example.com"}, expected)
+	}
+}
+
+func TestParseFormSwitch(t *testing.T) {
+	expected := []string{"-X", "POST", "-F", "a=1", "example.com?b=2"}
+	parseAndCompare(t, []string{"curlie", "-F", "post", "example.com?b=2", "a=1"}, expected)
+	expected = []string{"-F", "a=1", "http://example.com/?b=2"}
+	parseAndCompare(t, []string{"curlie", "--form", "http://example.com/?b=2", "a=1"}, expected)
+}
+
 func parseAndCompare(t *testing.T, args, expected []string) {
 	opts := Parse(args)
 	if !compareStrings(opts, expected) {
