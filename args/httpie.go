@@ -120,9 +120,13 @@ func parseArg(arg string) (typ argType, name, value string) {
 }
 
 func appendURLParam(u, name, value string) string {
+	var fragment string
+	if i := strings.IndexByte(u, '#'); i != -1 {
+		u, fragment = u[:i], u[i:]
+	}
 	sep := "?"
 	if strings.IndexByte(u, '?') != -1 {
 		sep = "&"
 	}
-	return u + sep + url.QueryEscape(name) + "=" + url.QueryEscape(value)
+	return u + sep + url.QueryEscape(name) + "=" + url.QueryEscape(value) + fragment
 }
