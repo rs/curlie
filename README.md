@@ -91,6 +91,19 @@ curlie -H 'Content-Type: application/x-www-form-urlencoded' \
   -d 'foo=bar' https://example.com/form
 ```
 
+### Nested JSON fields
+
+In JSON request mode (the default when `-F`/`--form` is not used), field names support HTTPie nested JSON bracket paths (`https://httpie.io/docs/cli/nested-json`):
+
+```sh
+curlie POST https://example.com \
+  'search[type]=id' 'search[id]:=1' 'search[keywords][]=APIs' 'items[1]=second'
+```
+
+- **Escaping:** Backslash-escaped brackets (`\[` and `\]`) and backslashes (`\\`) stay literal in the resulting key (for example, `a\[b\]=val` produces `{"a[b]":"val"}`, and `object[\1]=str` stores string key `"1"` instead of an array index). Flat keys without brackets are left unchanged.
+- **Bounds & errors:** Nested paths are capped at depth 32, arrays at length 1024, and serialized JSON payloads at 1 MiB. Malformed bracket sequences (unclosed/unmatched/nested brackets or trailing text), invalid or oversized array indices, and incompatible container types (such as mixing a root array with a flat field) return a clear error and exit non-zero instead of silently altering the payload.
+- **Migration note:** Keys containing unescaped brackets that previously failed to parse or clashed with an existing container were stored as literal flat keys. Escape those brackets with `\[` and `\]` if you want them treated as literal characters.
+
 ### Piping and streaming responses
 
 Curlie pretty-prints JSON in the terminal, preserving apostrophes in keys and string values. Omit `--pretty` when piping raw JSON to another command. To page a response in color, use `--pretty` to force formatting and `less -R` to display the colors:

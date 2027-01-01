@@ -44,7 +44,11 @@ func main() {
 	var stdin io.Reader = os.Stdin
 	input := &bytes.Buffer{}
 	var inputWriter io.Writer = input
-	opts := args.Parse(os.Args)
+	opts, err := args.ParseE(os.Args)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		os.Exit(1)
+	}
 
 	verbose := opts.Has("verbose") || opts.Has("v")
 	quiet := opts.Has("silent") || opts.Has("s")

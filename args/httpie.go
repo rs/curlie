@@ -27,9 +27,9 @@ const (
 	PostModeFORM
 )
 
-func parseFancyArgs(args []string, postMode PostMode) (opts Opts) {
+func parseFancyArgs(args []string, postMode PostMode) (opts Opts, err error) {
 	if len(args) == 0 {
-		return
+		return opts, nil
 	}
 	method := strings.ToUpper(args[0])
 	switch method {
@@ -41,7 +41,7 @@ func parseFancyArgs(args []string, postMode PostMode) (opts Opts) {
 		args = args[1:]
 	}
 	if len(args) == 0 {
-		return
+		return opts, nil
 	}
 	url := args[0]
 	var data interface{}
@@ -57,23 +57,35 @@ func parseFancyArgs(args []string, postMode PostMode) (opts Opts) {
 				opts = append(opts, "-F", name+"="+value)
 				continue
 			}
-			data = assignJSONField(data, name, value)
+			data, err = assignJSONField(data, name, value)
+			if err != nil {
+				return nil, err
+			}
 		case jsonArg:
 			var v interface{}
 			if json.Unmarshal([]byte(value), &v) != nil {
 				v = value
 			}
-			data = assignJSONField(data, name, v)
+			data, err = assignJSONField(data, name, v)
+			if err != nil {
+				return nil, err
+			}
 		default:
 			opts = append(opts, arg)
 		}
 	}
 	if data != nil {
-		j, _ := json.Marshal(data)
+		j, marshalErr := json.Marshal(data)
+		if marshalErr != nil {
+			return nil, fmt.Errorf("encode JSON payload: %w", marshalErr)
+		}
+		if len(j) > maxJSONBodySize {
+			return nil, fmt.Errorf("JSON payload size %d exceeds maximum %d bytes", len(j), maxJSONBodySize)
+		}
 		opts = append(opts, "-d", string(j))
 	}
 	opts = append(opts, normalizeURL(url))
-	return
+	return opts, nil
 }
 
 func normalizeURL(u string) string {
@@ -133,6 +145,12 @@ const (
 	jsonAppend
 )
 
+const (
+	maxJSONPathDepth   = 32
+	maxJSONArrayLength = 1024
+	maxJSONBodySize    = 1 << 20 // 1 MiB
+)
+
 // jsonPath is one step of an HTTPie nested field path.
 type jsonPath struct {
 	kind  jsonStepKind
@@ -142,28 +160,26 @@ type jsonPath struct {
 
 // assignJSONField stores value at the HTTPie path in name
 // (https://httpie.io/docs/cli/nested-json). A name without brackets stays a
-// top-level field, so existing requests are unchanged. A path that does not
-// parse, or that asks an array for a key or an object for an index, is stored
-// under the literal name instead of failing the request.
-func assignJSONField(root interface{}, name string, value interface{}) interface{} {
-	path, ok := parseJSONPath(name)
-	if !ok {
-		return setJSONKey(root, name, value)
-	}
-	next, err := setJSONPath(root, path, value)
+// top-level field, so existing requests are unchanged. Escaped brackets stay
+// literal in the resulting key. Malformed paths, out-of-bounds depths or array
+// indices, and incompatible container types return an error.
+func assignJSONField(root interface{}, name string, value interface{}) (interface{}, error) {
+	path, err := parseJSONPath(name)
 	if err != nil {
-		return setJSONKey(root, name, value)
+		return nil, err
 	}
-	return next
+	return setJSONPath(root, path, value)
 }
 
-func setJSONKey(root interface{}, name string, value interface{}) interface{} {
-	object, _ := root.(map[string]interface{})
-	if object == nil {
-		object = map[string]interface{}{}
+func jsonTypeName(v interface{}) string {
+	switch v.(type) {
+	case map[string]interface{}:
+		return "object"
+	case []interface{}:
+		return "array"
+	default:
+		return fmt.Sprintf("%T", v)
 	}
-	object[name] = value
-	return object
 }
 
 func setJSONPath(current interface{}, path []jsonPath, value interface{}) (interface{}, error) {
@@ -175,7 +191,7 @@ func setJSONPath(current interface{}, path []jsonPath, value interface{}) (inter
 	if current == nil {
 		object = map[string]interface{}{}
 	} else if !ok {
-		return nil, fmt.Errorf("object expected")
+		return nil, fmt.Errorf("cannot assign object key %q to %s", step.key, jsonTypeName(current))
 	}
 	child, err := assignJSONStep(object[step.key], path[1:], value)
 	if err != nil {
@@ -190,11 +206,14 @@ func setJSONIndex(current interface{}, step jsonPath, rest []jsonPath, value int
 	if current == nil {
 		array = []interface{}{}
 	} else if !ok {
-		return nil, fmt.Errorf("array expected")
+		return nil, fmt.Errorf("cannot assign array index to %s", jsonTypeName(current))
 	}
 	index := step.index
 	if step.kind == jsonAppend {
 		index = len(array)
+	}
+	if index >= maxJSONArrayLength {
+		return nil, fmt.Errorf("array index %d exceeds maximum length %d", index, maxJSONArrayLength)
 	}
 	for len(array) <= index {
 		array = append(array, nil)
@@ -214,15 +233,20 @@ func assignJSONStep(current interface{}, rest []jsonPath, value interface{}) (in
 	return setJSONPath(current, rest, value)
 }
 
-// parseJSONPath reads a bracket path. Escaped brackets and backslashes are
-// literal characters, and an escaped integer is an object key rather than an
-// array index. ok is false when the brackets are not a path.
-func parseJSONPath(name string) ([]jsonPath, bool) {
+// parseJSONPath reads a bracket path. Plain names without brackets stay
+// untouched. Backslash-escaped brackets and backslashes stay literal in the
+// resulting key, and an escaped integer inside brackets is an object key rather
+// than an array index. Malformed bracket sequences return an error.
+func parseJSONPath(name string) ([]jsonPath, error) {
+	if !strings.ContainsAny(name, "[]") {
+		return []jsonPath{{kind: jsonKey, key: name}}, nil
+	}
 	var path []jsonPath
 	var token strings.Builder
 	escaped := false
 	tokenEscaped := false
 	brackets := false
+	sawUnescapedBracket := false
 	for i := 0; i < len(name); {
 		r, size := utf8.DecodeRuneInString(name[i:])
 		i += size
@@ -238,25 +262,35 @@ func parseJSONPath(name string) ([]jsonPath, bool) {
 		case '\\':
 			escaped = true
 		case '[':
+			if brackets {
+				return nil, fmt.Errorf("malformed nested JSON path %q: nested '['", name)
+			}
 			if token.Len() > 0 {
-				// Text between brackets is a plain field name, not a path.
+				// Text between brackets is malformed, not a valid path.
 				if len(path) > 0 {
-					return nil, false
+					return nil, fmt.Errorf("malformed nested JSON path %q: unexpected text before '['", name)
 				}
 				path = append(path, jsonPath{kind: jsonKey, key: token.String()})
+				if len(path) > maxJSONPathDepth {
+					return nil, fmt.Errorf("nested JSON path %q exceeds maximum depth %d", name, maxJSONPathDepth)
+				}
 				token.Reset()
 			}
 			tokenEscaped = false
 			brackets = true
+			sawUnescapedBracket = true
 		case ']':
 			if !brackets {
-				return nil, false
+				return nil, fmt.Errorf("malformed nested JSON path %q: unmatched ']'", name)
 			}
-			step, ok := pathStep(token.String(), tokenEscaped)
-			if !ok {
-				return nil, false
+			step, err := pathStep(name, token.String(), tokenEscaped)
+			if err != nil {
+				return nil, err
 			}
 			path = append(path, step)
+			if len(path) > maxJSONPathDepth {
+				return nil, fmt.Errorf("nested JSON path %q exceeds maximum depth %d", name, maxJSONPathDepth)
+			}
 			token.Reset()
 			tokenEscaped = false
 			brackets = false
@@ -264,33 +298,43 @@ func parseJSONPath(name string) ([]jsonPath, bool) {
 			token.WriteRune(r)
 		}
 	}
-	if escaped || brackets {
-		return nil, false
+	if escaped {
+		return nil, fmt.Errorf("malformed nested JSON path %q: trailing escape", name)
+	}
+	if brackets {
+		return nil, fmt.Errorf("malformed nested JSON path %q: unclosed '['", name)
 	}
 	if token.Len() > 0 {
-		return nil, false
+		if !sawUnescapedBracket {
+			// Only escaped brackets appeared (e.g. a\[b\] -> literal key a[b]).
+			return []jsonPath{{kind: jsonKey, key: token.String()}}, nil
+		}
+		return nil, fmt.Errorf("malformed nested JSON path %q: unexpected text after ']'", name)
 	}
 	if len(path) == 0 {
-		return nil, false
+		return nil, fmt.Errorf("malformed nested JSON path %q: empty path", name)
 	}
-	return path, true
+	return path, nil
 }
 
-func pathStep(token string, escaped bool) (jsonPath, bool) {
+func pathStep(name, token string, escaped bool) (jsonPath, error) {
 	if token == "" {
-		return jsonPath{kind: jsonAppend}, true
+		return jsonPath{kind: jsonAppend}, nil
 	}
 	if !escaped && isArrayIndex(token) {
 		index, err := strconv.Atoi(token)
 		if err != nil || index < 0 {
-			return jsonPath{}, false
+			return jsonPath{}, fmt.Errorf("invalid array index %q in %q", token, name)
 		}
-		return jsonPath{kind: jsonIndex, index: index}, true
+		if index >= maxJSONArrayLength {
+			return jsonPath{}, fmt.Errorf("array index %d in %q exceeds maximum length %d", index, name, maxJSONArrayLength)
+		}
+		return jsonPath{kind: jsonIndex, index: index}, nil
 	}
 	if strings.IndexFunc(token, unicode.IsControl) >= 0 {
-		return jsonPath{}, false
+		return jsonPath{}, fmt.Errorf("invalid control character in nested JSON path %q", name)
 	}
-	return jsonPath{kind: jsonKey, key: token}, true
+	return jsonPath{kind: jsonKey, key: token}, nil
 }
 
 func isArrayIndex(token string) bool {
