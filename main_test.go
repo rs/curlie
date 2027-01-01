@@ -561,6 +561,14 @@ func TestRunCurlErrorWithoutHeaders(t *testing.T) {
 	}
 }
 
+// TestRunNextMultiTransferOrdering verifies the best-effort ordering contract
+// for multi-transfer (--next) invocations sharing a destination: each
+// transfer's headers precede its own body when stderr's rollover marker is
+// read before that transfer's body, and overall header/body order across
+// transfers is preserved. Because curl writes stdout and stderr to separate OS
+// pipes with no cross-pipe barrier between transfers, trailing stdout bytes
+// from transfer 1 can be buffered until transfer 2's headers finish if stderr
+// drains faster than stdout.
 func TestRunNextMultiTransferOrdering(t *testing.T) {
 	requireCurl(t)
 	// Keep payloads above curl's stdio pipe buffer while well below OutputSync's 1 MiB cap.
@@ -610,5 +618,289 @@ func TestRunNextMultiTransferOrdering(t *testing.T) {
 			t.Fatalf("iter %d: multi-transfer ordering violated (H1=%d B1=%d H2=%d B2=%d)",
 				i, idxH1, idxB1, idxH2, idxB2)
 		}
+	}
+}
+
+type blockedTestWriter struct {
+	startedOnce sync.Once
+	started     chan struct{}
+	unblock     <-chan struct{}
+	buf         syncBuffer
+}
+
+func (w *blockedTestWriter) Write(p []byte) (int, error) {
+	w.startedOnce.Do(func() {
+		close(w.started)
+	})
+	<-w.unblock
+	return w.buf.Write(p)
+}
+
+type notifySyncBuffer struct {
+	syncBuffer
+	wrote chan struct{}
+}
+
+func (b *notifySyncBuffer) Write(p []byte) (int, error) {
+	n, err := b.syncBuffer.Write(p)
+	if n > 0 {
+		select {
+		case b.wrote <- struct{}{}:
+		default:
+		}
+	}
+	return n, err
+}
+
+func TestRunRedirectedStreamsIndependentWithBlockedWriter(t *testing.T) {
+	requireCurl(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Independent", "yes")
+		_, _ = io.WriteString(w, `{"independent":true}`+"\n")
+	}))
+	defer srv.Close()
+
+	t.Run("blocked_stdout_does_not_block_stderr", func(t *testing.T) {
+		unblockOut := make(chan struct{})
+		blockedOut := &blockedTestWriter{
+			started: make(chan struct{}),
+			unblock: unblockOut,
+		}
+		errFlow := &notifySyncBuffer{wrote: make(chan struct{}, 16)}
+
+		done := make(chan int, 1)
+		go func() {
+			done <- run(
+				[]string{"curlie", "-v", srv.URL},
+				strings.NewReader(""),
+				blockedOut, errFlow,
+				true, false, false,
+				formatter.ColorScheme{},
+			)
+		}()
+
+		select {
+		case <-blockedOut.started:
+		case <-time.After(3 * time.Second):
+			close(unblockOut)
+			t.Fatal("timed out waiting for stdout writer to block")
+		}
+
+		deadline := time.NewTimer(3 * time.Second)
+		defer deadline.Stop()
+		for !strings.Contains(errFlow.String(), "X-Independent: yes") {
+			select {
+			case <-errFlow.wrote:
+			case <-deadline.C:
+				close(unblockOut)
+				t.Fatalf("stderr did not deliver headers while stdout was blocked; got %q", errFlow.String())
+			}
+		}
+
+		close(unblockOut)
+		select {
+		case status := <-done:
+			if status != 0 {
+				t.Fatalf("status = %d, stderr:\n%s", status, errFlow.String())
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for run() to exit after unblocking stdout")
+		}
+		if !strings.Contains(blockedOut.buf.String(), `"independent":true`) {
+			t.Fatalf("expected stdout body after unblock, got %q", blockedOut.buf.String())
+		}
+	})
+
+	t.Run("blocked_stderr_does_not_block_stdout", func(t *testing.T) {
+		unblockErr := make(chan struct{})
+		blockedErr := &blockedTestWriter{
+			started: make(chan struct{}),
+			unblock: unblockErr,
+		}
+		outFlow := &notifySyncBuffer{wrote: make(chan struct{}, 16)}
+
+		done := make(chan int, 1)
+		go func() {
+			done <- run(
+				[]string{"curlie", "-v", srv.URL},
+				strings.NewReader(""),
+				outFlow, blockedErr,
+				true, false, false,
+				formatter.ColorScheme{},
+			)
+		}()
+
+		select {
+		case <-blockedErr.started:
+		case <-time.After(3 * time.Second):
+			close(unblockErr)
+			t.Fatal("timed out waiting for stderr writer to block")
+		}
+
+		deadline := time.NewTimer(3 * time.Second)
+		defer deadline.Stop()
+		for !strings.Contains(outFlow.String(), `"independent":true`) {
+			select {
+			case <-outFlow.wrote:
+			case <-deadline.C:
+				close(unblockErr)
+				t.Fatalf("stdout did not deliver body while stderr was blocked; got %q", outFlow.String())
+			}
+		}
+
+		close(unblockErr)
+		select {
+		case status := <-done:
+			if status != 0 {
+				t.Fatalf("status = %d, stderr:\n%s", status, blockedErr.buf.String())
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for run() to exit after unblocking stderr")
+		}
+		if !strings.Contains(blockedErr.buf.String(), "X-Independent: yes") {
+			t.Fatalf("expected stderr headers after unblock, got %q", blockedErr.buf.String())
+		}
+	})
+}
+
+func TestRunSharedRedirectedStreamsStillStream(t *testing.T) {
+	requireCurl(t)
+
+	for _, tc := range []struct {
+		name      string
+		buildArgv func(t *testing.T, url string) []string
+		chunkPad  int
+	}{
+		{
+			name: "negated_verbose",
+			buildArgv: func(_ *testing.T, url string) []string {
+				return []string{"curlie", "-v", "--no-verbose", url}
+			},
+			chunkPad: 16 * 1024,
+		},
+		{
+			name: "curl_config_no_verbose",
+			buildArgv: func(t *testing.T, url string) []string {
+				cfgPath := filepath.Join(t.TempDir(), "curl.cfg")
+				if err := os.WriteFile(cfgPath, []byte("no-verbose\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				return []string{"curlie", "-v", "-K", cfgPath, url}
+			},
+			chunkPad: 16 * 1024,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			firstChunk := "data: event-0 " + strings.Repeat("s", tc.chunkPad) + "\n\n"
+			const secondChunk = "data: event-1\n\n"
+
+			firstReceived := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseServer := func() {
+				releaseOnce.Do(func() {
+					close(firstReceived)
+				})
+			}
+			defer releaseServer()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher, _ := w.(http.Flusher)
+				_, _ = io.WriteString(w, firstChunk)
+				if flusher != nil {
+					flusher.Flush()
+				}
+				select {
+				case <-firstReceived:
+				case <-r.Context().Done():
+					return
+				case <-time.After(5 * time.Second):
+					return
+				}
+				_, _ = io.WriteString(w, secondChunk)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}))
+			defer srv.Close()
+
+			pr, pw := io.Pipe()
+			defer pr.Close()
+
+			done := make(chan int, 1)
+			argv := tc.buildArgv(t, srv.URL)
+			go func() {
+				done <- run(
+					argv,
+					strings.NewReader(""),
+					pw, pw,
+					true, false, false,
+					formatter.ColorScheme{},
+				)
+				_ = pw.Close()
+			}()
+
+			type readChunk struct {
+				data string
+				err  error
+			}
+			chunks := make(chan readChunk, 16)
+			go func() {
+				buf := make([]byte, 4096)
+				for {
+					n, err := pr.Read(buf)
+					if n > 0 {
+						chunks <- readChunk{data: string(buf[:n])}
+					}
+					if err != nil {
+						chunks <- readChunk{err: err}
+						return
+					}
+				}
+			}()
+
+			var out strings.Builder
+			signaled := false
+			deadline := time.NewTimer(3 * time.Second)
+			defer deadline.Stop()
+
+		readLoop:
+			for {
+				select {
+				case ch := <-chunks:
+					if ch.data != "" {
+						out.WriteString(ch.data)
+						if !signaled && strings.Contains(out.String(), "data: event-0 ") {
+							signaled = true
+							releaseServer()
+						}
+					}
+					if ch.err == io.EOF {
+						break readLoop
+					}
+					if ch.err != nil {
+						t.Fatal(ch.err)
+					}
+				case <-deadline.C:
+					t.Fatalf("timed out waiting for shared-stream response (signaled=%t, outLen=%d)", signaled, out.Len())
+				}
+			}
+
+			if !signaled {
+				t.Fatalf("first chunk never arrived before server closed")
+			}
+			select {
+			case status := <-done:
+				if status != 0 {
+					t.Fatalf("status = %d", status)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for run() to return")
+			}
+			if !strings.Contains(out.String(), secondChunk) {
+				t.Fatalf("missing second chunk in output")
+			}
+		})
 	}
 }

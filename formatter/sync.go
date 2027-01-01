@@ -3,6 +3,8 @@ package formatter
 import (
 	"bytes"
 	"io"
+	"os"
+	"reflect"
 	"sync"
 	"time"
 )
@@ -12,16 +14,33 @@ const (
 	defaultReleaseGrace     = 100 * time.Millisecond
 )
 
-// OutputSync coordinates concurrent writes to stdout and stderr so that
-// write calls never interleave mid-write, and optionally buffers stdout until
-// Release or Flush is called (for example, after response headers finish
-// writing to stderr). If buffered stdout does not see response headers begin
-// within a short grace window, buffering releases automatically so streaming
-// is preserved when headers are suppressed (for example via curl config).
+// OutputSync coordinates concurrent writes to stdout and stderr when both
+// streams share the same underlying destination (such as a terminal or a
+// combined shell redirection like `> out 2>&1`).
+//
+// In shared-destination mode, write calls are serialized so stdout and stderr
+// never interleave mid-write, and stdout is optionally buffered until Release
+// or Flush is called (for example, after response headers finish writing to
+// stderr). If buffered stdout does not see response headers begin within a
+// short grace window, buffering releases automatically so streaming is
+// preserved when headers are suppressed (for example via curl config).
+//
+// When stdout and stderr point to separate destinations (such as `> body 2>
+// headers` or independent pipes), OutputSync leaves both streams completely
+// independent: no shared mutex is held across writes and stdout is never
+// buffered waiting on stderr, so backpressure on one stream never blocks
+// delivery on the other.
+//
+// Multi-transfer ordering (--next / multiple URLs) in shared-destination mode
+// is best-effort: curl writes stdout and stderr to separate OS pipes without a
+// cross-pipe barrier between transfers, so pipe scheduling across back-to-back
+// transfers can deliver a new transfer's stderr marker slightly before or after
+// the preceding transfer's trailing stdout bytes.
 type OutputSync struct {
-	mu          sync.Mutex
 	rawOut      io.Writer
 	rawErr      io.Writer
+	shared      bool
+	mu          sync.Mutex
 	pending     bytes.Buffer
 	maxBuf      int
 	grace       time.Duration
@@ -33,13 +52,23 @@ type OutputSync struct {
 	outErr      error
 }
 
-// NewOutputSync creates a coordinator for stdout and stderr. If bufferStdout
-// is true, writes to Stdout() are buffered (up to a bounded cap) until
-// Release(), Rearm() rollover, grace-timer expiry, or Flush() is called.
+// NewOutputSync creates a coordinator for stdout and stderr. When stdout and
+// stderr share the same destination and bufferStdout is true, writes to
+// Stdout() are buffered (up to a bounded cap) until Release(), Rearm()
+// rollover, grace-timer expiry, or Flush() is called. When stdout and stderr
+// target separate destinations, both streams remain unbuffered and independent.
 func NewOutputSync(stdout, stderr io.Writer, bufferStdout bool) *OutputSync {
+	return newOutputSync(stdout, stderr, bufferStdout, sameDestination(stdout, stderr))
+}
+
+func newOutputSync(stdout, stderr io.Writer, bufferStdout, shared bool) *OutputSync {
+	if !shared {
+		bufferStdout = false
+	}
 	return &OutputSync{
 		rawOut:    stdout,
 		rawErr:    stderr,
+		shared:    shared,
 		maxBuf:    defaultMaxPendingStdout,
 		grace:     defaultReleaseGrace,
 		canBuffer: bufferStdout,
@@ -47,13 +76,59 @@ func NewOutputSync(stdout, stderr io.Writer, bufferStdout bool) *OutputSync {
 	}
 }
 
-// Stdout returns an io.Writer synchronized with Stderr().
+func sameDestination(stdout, stderr io.Writer) bool {
+	if stdout == nil || stderr == nil {
+		return false
+	}
+	if outFile, ok := stdout.(*os.File); ok {
+		errFile, ok := stderr.(*os.File)
+		if !ok {
+			return false
+		}
+		if outFile == errFile {
+			return true
+		}
+		outInfo, outErr := outFile.Stat()
+		errInfo, errErr := errFile.Stat()
+		if outErr == nil && errErr == nil {
+			return os.SameFile(outInfo, errInfo)
+		}
+		return false
+	}
+	if _, ok := stderr.(*os.File); ok {
+		return false
+	}
+	outVal := reflect.ValueOf(stdout)
+	errVal := reflect.ValueOf(stderr)
+	if outVal.Type() != errVal.Type() {
+		return false
+	}
+	if outVal.Kind() == reflect.Ptr {
+		return outVal.Pointer() == errVal.Pointer()
+	}
+	if outVal.Kind() == reflect.Struct && outVal.NumField() == 0 {
+		return true
+	}
+	return false
+}
+
+// Stdout returns an io.Writer for stdout. When stdout and stderr share a
+// destination, writes are coordinated with Stderr(); otherwise stdout writes
+// directly to the underlying writer with no shared locking or buffering.
 func (s *OutputSync) Stdout() io.Writer {
+	if !s.shared {
+		return s.rawOut
+	}
 	return syncStdoutWriter{s: s}
 }
 
-// Stderr returns an io.Writer synchronized with Stdout().
+// Stderr returns an io.Writer for stderr. When stdout and stderr share a
+// destination, writes are coordinated with Stdout(); otherwise stderr writes
+// directly to the underlying writer with no shared locking.
 func (s *OutputSync) Stderr() io.Writer {
+	if !s.shared {
+		return s.rawErr
+	}
 	return syncStderrWriter{s: s}
 }
 
@@ -61,6 +136,9 @@ func (s *OutputSync) Stderr() io.Writer {
 // stderr for the current transfer, cancelling the no-headers grace timer so
 // buffered stdout waits for the header block to finish.
 func (s *OutputSync) MarkHeadersStarted() {
+	if !s.shared {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.buffering {
@@ -71,8 +149,13 @@ func (s *OutputSync) MarkHeadersStarted() {
 }
 
 // Rearm re-enables stdout buffering for a subsequent transfer (such as with
-// curl --next) when OutputSync was created with bufferStdout=true.
+// curl --next) when OutputSync was created in shared-destination mode with
+// bufferStdout=true. Ordering across consecutive transfers is best-effort
+// because curl writes stdout and stderr to separate OS pipes.
 func (s *OutputSync) Rearm() {
+	if !s.shared {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.canBuffer || s.outErr != nil {
@@ -95,6 +178,9 @@ func (s *OutputSync) Rearm() {
 // Release flushes any buffered stdout output and switches stdout to direct
 // synchronized pass-through. It is safe to call concurrently and multiple times.
 func (s *OutputSync) Release() {
+	if !s.shared {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stopTimerLocked()
@@ -110,6 +196,9 @@ func (s *OutputSync) Release() {
 // Flush flushes any remaining buffered stdout output and disables buffering.
 // Any write error encountered during Release or Flush is returned.
 func (s *OutputSync) Flush() error {
+	if !s.shared {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stopTimerLocked()

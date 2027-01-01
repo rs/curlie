@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -29,34 +31,34 @@ func (b *lockedBuffer) String() string {
 }
 
 func TestOutputSyncBuffersUntilRelease(t *testing.T) {
-	var out, errBuf bytes.Buffer
-	osync := NewOutputSync(&out, &errBuf, true)
+	var combined lockedBuffer
+	osync := NewOutputSync(&combined, &combined, true)
 
 	if _, err := osync.Stdout().Write([]byte(`{"early":true}`)); err != nil {
 		t.Fatal(err)
 	}
-	if out.Len() != 0 {
-		t.Fatalf("expected stdout to be buffered before Release, got %q", out.String())
+	if combined.String() != "" {
+		t.Fatalf("expected stdout to be buffered before Release, got %q", combined.String())
 	}
 
 	if _, err := osync.Stderr().Write([]byte("HTTP/1.1 200 OK\r\n\r\n")); err != nil {
 		t.Fatal(err)
 	}
-	if out.Len() != 0 {
-		t.Fatalf("expected stdout to remain buffered while stderr writes, got %q", out.String())
+	if got := combined.String(); got != "HTTP/1.1 200 OK\r\n\r\n" {
+		t.Fatalf("expected only stderr to be written while stdout is buffered, got %q", got)
 	}
 
 	osync.Release()
-	if got := out.String(); got != `{"early":true}` {
-		t.Fatalf("after Release, out = %q, want %q", got, `{"early":true}`)
+	if got := combined.String(); got != "HTTP/1.1 200 OK\r\n\r\n{\"early\":true}" {
+		t.Fatalf("after Release, combined = %q", got)
 	}
 
 	// Subsequent writes go directly through without buffering.
 	if _, err := osync.Stdout().Write([]byte("\n")); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.String(); got != "{\"early\":true}\n" {
-		t.Fatalf("after pass-through write, out = %q", got)
+	if got := combined.String(); got != "HTTP/1.1 200 OK\r\n\r\n{\"early\":true}\n" {
+		t.Fatalf("after pass-through write, combined = %q", got)
 	}
 }
 
@@ -138,8 +140,8 @@ func TestOutputSyncConcurrentHeadersAndJSONNoInterleaving(t *testing.T) {
 }
 
 func TestOutputSyncFlushWithoutRelease(t *testing.T) {
-	var out, errBuf bytes.Buffer
-	osync := NewOutputSync(&out, &errBuf, true)
+	var out bytes.Buffer
+	osync := NewOutputSync(&out, &out, true)
 
 	if _, err := osync.Stdout().Write([]byte("curl 8.5.0\n")); err != nil {
 		t.Fatal(err)
@@ -156,8 +158,8 @@ func TestOutputSyncFlushWithoutRelease(t *testing.T) {
 }
 
 func TestOutputSyncBufferCapSpillover(t *testing.T) {
-	var out, errBuf bytes.Buffer
-	osync := NewOutputSync(&out, &errBuf, true)
+	var out bytes.Buffer
+	osync := NewOutputSync(&out, &out, true)
 	osync.maxBuf = 16
 
 	if _, err := osync.Stdout().Write([]byte("0123456789")); err != nil {
@@ -217,14 +219,14 @@ type failingWriter struct {
 	err error
 }
 
-func (f failingWriter) Write([]byte) (int, error) {
+func (f *failingWriter) Write([]byte) (int, error) {
 	return 0, f.err
 }
 
 func TestOutputSyncPropagatesFlushError(t *testing.T) {
 	wantErr := errors.New("broken pipe")
-	var errBuf bytes.Buffer
-	osync := NewOutputSync(failingWriter{err: wantErr}, &errBuf, true)
+	fw := &failingWriter{err: wantErr}
+	osync := NewOutputSync(fw, fw, true)
 
 	if _, err := osync.Stdout().Write([]byte("hello")); err != nil {
 		t.Fatal(err)
@@ -241,13 +243,13 @@ func TestOutputSyncPropagatesFlushError(t *testing.T) {
 
 type zeroWriter struct{}
 
-func (zeroWriter) Write([]byte) (int, error) {
+func (*zeroWriter) Write([]byte) (int, error) {
 	return 0, nil
 }
 
 func TestOutputSyncHandlesZeroLengthShortWrite(t *testing.T) {
-	var errBuf bytes.Buffer
-	osync := NewOutputSync(zeroWriter{}, &errBuf, true)
+	zw := &zeroWriter{}
+	osync := NewOutputSync(zw, zw, true)
 	if _, err := osync.Stdout().Write([]byte("hello")); err != nil {
 		t.Fatal(err)
 	}
@@ -274,8 +276,7 @@ func (w *signalWriter) Write(p []byte) (int, error) {
 
 func TestOutputSyncGraceTimerReleasesWhenNoHeadersArrive(t *testing.T) {
 	out := &signalWriter{wrote: make(chan struct{}, 4)}
-	var errBuf lockedBuffer
-	osync := NewOutputSync(out, &errBuf, true)
+	osync := NewOutputSync(out, out, true)
 	osync.grace = 15 * time.Millisecond
 
 	if _, err := osync.Stdout().Write([]byte("chunk-0\n")); err != nil {
@@ -304,8 +305,8 @@ func TestOutputSyncGraceTimerReleasesWhenNoHeadersArrive(t *testing.T) {
 }
 
 func TestOutputSyncMarkHeadersStartedCancelsGraceTimer(t *testing.T) {
-	var out, errBuf lockedBuffer
-	osync := NewOutputSync(&out, &errBuf, true)
+	var combined lockedBuffer
+	osync := NewOutputSync(&combined, &combined, true)
 	osync.grace = 15 * time.Millisecond
 
 	if _, err := osync.Stdout().Write([]byte(`{"early":true}`)); err != nil {
@@ -314,7 +315,7 @@ func TestOutputSyncMarkHeadersStartedCancelsGraceTimer(t *testing.T) {
 	osync.MarkHeadersStarted()
 
 	time.Sleep(45 * time.Millisecond)
-	if got := out.String(); got != "" {
+	if got := combined.String(); got != "" {
 		t.Fatalf("expected stdout to stay buffered after MarkHeadersStarted, got %q", got)
 	}
 
@@ -322,8 +323,8 @@ func TestOutputSyncMarkHeadersStartedCancelsGraceTimer(t *testing.T) {
 		t.Fatal(err)
 	}
 	osync.Release()
-	if got := out.String(); got != `{"early":true}` {
-		t.Fatalf("after Release, out = %q, want %q", got, `{"early":true}`)
+	if got := combined.String(); got != "HTTP/1.1 200 OK\r\n\r\n{\"early\":true}" {
+		t.Fatalf("after Release, combined = %q", got)
 	}
 }
 
@@ -383,8 +384,8 @@ func TestOutputSyncRearmMultiTransfer(t *testing.T) {
 }
 
 func TestOutputSyncRearmNoopWhenUnbuffered(t *testing.T) {
-	var out, errBuf bytes.Buffer
-	osync := NewOutputSync(&out, &errBuf, false)
+	var out bytes.Buffer
+	osync := NewOutputSync(&out, &out, false)
 	osync.Rearm()
 	if _, err := osync.Stdout().Write([]byte("immediate")); err != nil {
 		t.Fatal(err)
@@ -392,4 +393,226 @@ func TestOutputSyncRearmNoopWhenUnbuffered(t *testing.T) {
 	if out.String() != "immediate" {
 		t.Fatalf("got %q, want %q", out.String(), "immediate")
 	}
+}
+
+type uncomparableWriter struct {
+	chunks []string
+}
+
+func (w uncomparableWriter) Write(p []byte) (int, error) {
+	_ = append(w.chunks, string(p))
+	return len(p), nil
+}
+
+func TestSameDestination(t *testing.T) {
+	var b1, b2 bytes.Buffer
+	if !sameDestination(&b1, &b1) {
+		t.Fatal("expected identical buffer pointers to share destination")
+	}
+	if sameDestination(&b1, &b2) {
+		t.Fatal("expected distinct buffer pointers to be separate")
+	}
+	if !sameDestination(io.Discard, io.Discard) {
+		t.Fatal("expected io.Discard and io.Discard to share destination")
+	}
+	if sameDestination(uncomparableWriter{}, uncomparableWriter{}) {
+		t.Fatal("expected non-pointer uncomparable writers to safely return false")
+	}
+
+	r1, w1, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r1.Close()
+	defer w1.Close()
+
+	r2, w2, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Close()
+	defer w2.Close()
+
+	if !sameDestination(w1, w1) {
+		t.Fatal("expected identical *os.File pipe to share destination")
+	}
+	if sameDestination(w1, w2) {
+		t.Fatal("expected distinct *os.File pipes to be separate")
+	}
+	if sameDestination(w1, &b1) || sameDestination(&b1, w1) {
+		t.Fatal("expected mixed *os.File and bytes.Buffer to be separate")
+	}
+
+	tmpDir := t.TempDir()
+	pathA := filepath.Join(tmpDir, "a.log")
+	pathB := filepath.Join(tmpDir, "b.log")
+	fA1, err := os.OpenFile(pathA, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fA1.Close()
+	fA2, err := os.OpenFile(pathA, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fA2.Close()
+	fB, err := os.OpenFile(pathB, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fB.Close()
+
+	if !sameDestination(fA1, fA2) {
+		t.Fatal("expected two *os.File handles to the same file to share destination")
+	}
+	if sameDestination(fA1, fB) {
+		t.Fatal("expected two *os.File handles to different files to be separate")
+	}
+}
+
+func TestOutputSyncIndependentStreamsDoNotBuffer(t *testing.T) {
+	var out, errBuf lockedBuffer
+	osync := NewOutputSync(&out, &errBuf, true)
+
+	if _, err := osync.Stdout().Write([]byte(`{"stream":"immediate"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != `{"stream":"immediate"}` {
+		t.Fatalf("expected immediate pass-through on independent stdout, got %q", got)
+	}
+	if _, err := osync.Stderr().Write([]byte("HTTP/1.1 200 OK\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	osync.MarkHeadersStarted()
+	osync.Rearm()
+	osync.Release()
+	if err := osync.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got := errBuf.String(); got != "HTTP/1.1 200 OK\r\n\r\n" {
+		t.Fatalf("errBuf = %q, want headers", got)
+	}
+}
+
+type blockingWriter struct {
+	startedOnce sync.Once
+	started     chan struct{}
+	unblock     <-chan struct{}
+	buf         lockedBuffer
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	w.startedOnce.Do(func() {
+		close(w.started)
+	})
+	<-w.unblock
+	return w.buf.Write(p)
+}
+
+func TestOutputSyncBlockedWriterDoesNotBlockOtherStream(t *testing.T) {
+	t.Run("blocked_stdout_does_not_block_stderr", func(t *testing.T) {
+		unblockOut := make(chan struct{})
+		blockedOut := &blockingWriter{
+			started: make(chan struct{}),
+			unblock: unblockOut,
+		}
+		errFlow := &signalWriter{wrote: make(chan struct{}, 4)}
+
+		osync := NewOutputSync(blockedOut, errFlow, true)
+
+		outDone := make(chan error, 1)
+		go func() {
+			_, err := osync.Stdout().Write([]byte(`{"body":true}`))
+			outDone <- err
+		}()
+
+		select {
+		case <-blockedOut.started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for stdout writer to enter blocked Write")
+		}
+
+		errDone := make(chan error, 1)
+		go func() {
+			_, err := osync.Stderr().Write([]byte("HTTP/1.1 200 OK\r\n\r\n"))
+			errDone <- err
+		}()
+
+		select {
+		case err := <-errDone:
+			if err != nil {
+				t.Fatalf("stderr write error: %v", err)
+			}
+		case <-time.After(time.Second):
+			close(unblockOut)
+			t.Fatal("stderr blocked while stdout writer was blocked")
+		}
+		if got := errFlow.String(); got != "HTTP/1.1 200 OK\r\n\r\n" {
+			close(unblockOut)
+			t.Fatalf("stderr output = %q", got)
+		}
+
+		close(unblockOut)
+		select {
+		case err := <-outDone:
+			if err != nil {
+				t.Fatalf("stdout write error: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for unblocked stdout write")
+		}
+	})
+
+	t.Run("blocked_stderr_does_not_block_stdout", func(t *testing.T) {
+		unblockErr := make(chan struct{})
+		blockedErr := &blockingWriter{
+			started: make(chan struct{}),
+			unblock: unblockErr,
+		}
+		outFlow := &signalWriter{wrote: make(chan struct{}, 4)}
+
+		osync := NewOutputSync(outFlow, blockedErr, true)
+
+		errDone := make(chan error, 1)
+		go func() {
+			_, err := osync.Stderr().Write([]byte("HTTP/1.1 200 OK\r\n\r\n"))
+			errDone <- err
+		}()
+
+		select {
+		case <-blockedErr.started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for stderr writer to enter blocked Write")
+		}
+
+		outDone := make(chan error, 1)
+		go func() {
+			_, err := osync.Stdout().Write([]byte(`{"body":true}`))
+			outDone <- err
+		}()
+
+		select {
+		case err := <-outDone:
+			if err != nil {
+				t.Fatalf("stdout write error: %v", err)
+			}
+		case <-time.After(time.Second):
+			close(unblockErr)
+			t.Fatal("stdout blocked while stderr writer was blocked")
+		}
+		if got := outFlow.String(); got != `{"body":true}` {
+			close(unblockErr)
+			t.Fatalf("stdout output = %q", got)
+		}
+
+		close(unblockErr)
+		select {
+		case err := <-errDone:
+			if err != nil {
+				t.Fatalf("stderr write error: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for unblocked stderr write")
+		}
+	})
 }

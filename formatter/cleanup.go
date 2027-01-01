@@ -23,7 +23,9 @@ type HeaderCleaner struct {
 
 	// OnTransferStart is called when a new request or response transfer begins
 	// after a previous response's headers have already completed (for example,
-	// with curl --next or multiple URLs).
+	// with curl --next or multiple URLs). Because curl writes stdout and stderr
+	// to separate pipes with no cross-pipe barrier between transfers, transfer
+	// rollover detection on stderr is best-effort relative to stdout pipe reads.
 	OnTransferStart func()
 
 	// OnHeadersStart is called when an HTTP response status line is seen for
