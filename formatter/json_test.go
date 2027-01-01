@@ -24,6 +24,31 @@ func TestJSONPreservesQuotesInsideStrings(t *testing.T) {
 	}
 }
 
+func TestJSONEscapedBackslashBeforeClosingQuote(t *testing.T) {
+	// The second case splits the input between the two backslashes.
+	for _, chunks := range [][]string{
+		{`{"path":"C:\\temp\\","msg":"hello big \"world\"","n":1}`},
+		{`{"path":"C:\\temp\`, `\","msg":"hello big \"world\"","n":1}`},
+	} {
+		var out bytes.Buffer
+		writer := JSON{Out: &out}
+		for _, chunk := range chunks {
+			if _, err := writer.Write([]byte(chunk)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const want = `{
+    "path": "C:\\temp\\",
+    "msg": "hello big \"world\"",
+    "n": 1
+}
+`
+		if out.String() != want {
+			t.Errorf("got %q, want %q", out.String(), want)
+		}
+	}
+}
+
 func TestJSONFormatsUpToMaxIndentLevel(t *testing.T) {
 	const depth = 64
 	input := strings.Repeat("[", depth) + "1" + strings.Repeat("]", depth)
