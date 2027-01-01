@@ -66,7 +66,15 @@ func (opts *Opts) Remove(opt string) bool {
 }
 
 // Parse converts an HTTPie like argv into a list of curl options.
-func Parse(argv Opts) (opts Opts) {
+// Errors from invalid nested JSON paths are ignored; use ParseE to handle them.
+func Parse(argv Opts) Opts {
+	opts, _ := ParseE(argv)
+	return opts
+}
+
+// ParseE converts an HTTPie like argv into a list of curl options and returns
+// an error if a nested JSON path or payload is invalid.
+func ParseE(argv Opts) (opts Opts, err error) {
 	isForm := argv.Has("F") || argv.Has("form")
 	if isForm {
 		argv.Remove("F")
@@ -117,9 +125,13 @@ func Parse(argv Opts) (opts Opts) {
 		if isForm {
 			postMode = PostModeFORM
 		}
-		opts = append(opts, parseFancyArgs(args, postMode)...)
+		fancy, parseErr := parseFancyArgs(args, postMode)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		opts = append(opts, fancy...)
 	}
-	return
+	return opts, nil
 }
 
 func longHasValue(arg string) bool {
