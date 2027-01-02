@@ -29,17 +29,31 @@ func TestParseHead(t *testing.T) {
 }
 
 func TestParseCurlForm(t *testing.T) {
-	expected := []string{"-F", "file=@a.txt", "-F", "note=hi", "example.com"}
 	for _, flag := range []string{"-F", "--form"} {
-		parseAndCompare(t, []string{"curlie", flag, "file=@a.txt", flag, "note=hi", "example.com"}, expected)
+		for _, part := range []string{"file=@a.txt", "path/name=hi", "/name=hi", "a:b=hi", "url=http://example.com/?a=b"} {
+			parseAndCompare(t, []string{"curlie", flag, part, flag, "note=hi", "example.com"},
+				[]string{"-F", part, "-F", "note=hi", "example.com"})
+			parseAndCompare(t, []string{"curlie", "example.com", flag, part}, []string{"-F", part, "example.com"})
+			parseAndCompare(t, []string{"curlie", flag, part, "--", "example.com"}, []string{"-F", part, "example.com"})
+		}
 	}
 }
 
 func TestParseFormSwitch(t *testing.T) {
-	expected := []string{"-X", "POST", "-F", "a=1", "example.com?b=2"}
-	parseAndCompare(t, []string{"curlie", "-F", "post", "example.com?b=2", "a=1"}, expected)
-	expected = []string{"-F", "a=1", "http://example.com/?b=2"}
-	parseAndCompare(t, []string{"curlie", "--form", "http://example.com/?b=2", "a=1"}, expected)
+	for _, url := range []string{
+		"http://example.com/?b=2", "http://example.com/b=2", "//example.com/b=2",
+		"example.com?b=2", "example.com/b=2", "localhost/b=2", "localhost:8080/b=2",
+	} {
+		want := normalizeURL(url)
+		parseAndCompare(t, []string{"curlie", "-F", url, "a=1"}, []string{"-F", "a=1", want})
+		parseAndCompare(t, []string{"curlie", "-F", "--", url, "a=1"}, []string{"-F", "a=1", want})
+		parseAndCompare(t, []string{"curlie", "-F", "post", url, "a=1"}, []string{"-X", "POST", "-F", "a=1", want})
+		parseAndCompare(t, []string{"curlie", "post", url, "a=1", "-F"}, []string{"-X", "POST", "-F", "a=1", want})
+	}
+}
+
+func TestParseFormAfterOptionsEnd(t *testing.T) {
+	parseAndCompare(t, []string{"curlie", "--", "-F", "a=1"}, []string{"-d", `{"a":"1"}`, normalizeURL("-F")})
 }
 
 func parseAndCompare(t *testing.T, args, expected []string) {
