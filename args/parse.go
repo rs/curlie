@@ -67,11 +67,7 @@ func (opts *Opts) Remove(opt string) bool {
 
 // Parse converts an HTTPie like argv into a list of curl options.
 func Parse(argv Opts) (opts Opts) {
-	isForm := argv.Has("F") || argv.Has("form")
-	if isForm {
-		argv.Remove("F")
-		argv.Remove("form")
-	}
+	isForm := false
 	args := []string{}
 	sort.Strings(curlLongValues)
 	more := true
@@ -84,6 +80,15 @@ func Parse(argv Opts) (opts Opts) {
 		if arg == "--" {
 			// Enf of opts marker
 			more = false
+			continue
+		}
+		if arg == "-F" || arg == "--form" {
+			isForm = true
+			// curl syntax: the next argument is the form part.
+			if i+1 < len(argv) && isFormPart(argv[i+1]) {
+				opts = append(opts, "-F", argv[i+1])
+				i++
+			}
 			continue
 		}
 		if arg[1] == '-' {
@@ -120,6 +125,19 @@ func Parse(argv Opts) (opts Opts) {
 		opts = append(opts, parseFancyArgs(args, postMode)...)
 	}
 	return
+}
+
+// isFormPart reports whether arg is a curl "name=content" form part rather
+// than a method or URL following -F used as a switch.
+func isFormPart(arg string) bool {
+	name, _, ok := strings.Cut(arg, "=")
+	if !ok || name == "" || strings.ContainsAny(name, "?#") || strings.HasPrefix(name, "//") {
+		return false
+	}
+	// A slash is valid in a part name, unless what precedes it looks like a
+	// scheme or a host: http://host/a=b, example.com/a=b, :8080/a=b.
+	host, _, hasSlash := strings.Cut(name, "/")
+	return !hasSlash || host != "localhost" && !strings.ContainsAny(host, ".:")
 }
 
 func longHasValue(arg string) bool {

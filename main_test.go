@@ -2,6 +2,10 @@ package main
 
 import (
 	"errors"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +35,65 @@ func TestMissingCurl(t *testing.T) {
 	}
 	if !strings.Contains(string(output), "curl") {
 		t.Fatalf("expected a curl startup diagnostic, got %q", output)
+	}
+}
+
+func TestCurlFormRequest(t *testing.T) {
+	if argv := os.Getenv("CURLIE_TEST_FORM_ARGS"); argv != "" {
+		os.Args = append([]string{"curlie"}, strings.Split(argv, "\n")...)
+		main()
+		return
+	}
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl not available")
+	}
+
+	upload := filepath.Join(t.TempDir(), "a.txt")
+	if err := os.WriteFile(upload, []byte("file content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	requests := make(chan map[string]string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := map[string]string{"method": r.Method}
+		defer func() { requests <- got }()
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		for name, values := range r.MultipartForm.Value {
+			got[name] = strings.Join(values, ",")
+		}
+		for name, files := range r.MultipartForm.File {
+			f, err := files[0].Open()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			body, _ := io.ReadAll(f)
+			f.Close()
+			got[name] = files[0].Filename + ": " + string(body)
+		}
+	}))
+	defer srv.Close()
+
+	for _, argv := range [][]string{
+		{"-F", "file=@" + upload, "--form", "path/name=hi", srv.URL},
+		{srv.URL, "-F", "file=@" + upload, "--form", "path/name=hi"},
+		{"-F", "file=@" + upload, "--form", "path/name=hi", "--", srv.URL},
+		{"-F", "post", srv.URL, "file=@" + upload, "path/name=hi"},
+	} {
+		// A nil Stdin is the null device, not a terminal.
+		cmd := exec.Command(os.Args[0], "-test.run=^TestCurlFormRequest$")
+		cmd.Env = append(os.Environ(), "CURLIE_TEST_FORM_ARGS="+strings.Join(argv, "\n"))
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("curlie %q: %v; output: %s", argv, err, output)
+		}
+		got := <-requests
+		want := map[string]string{"method": "POST", "file": "a.txt: file content", "path/name": "hi"}
+		if !maps.Equal(got, want) {
+			t.Errorf("curlie %q sent %q; want %q", argv, got, want)
+		}
 	}
 }
 
