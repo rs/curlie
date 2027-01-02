@@ -44,7 +44,8 @@ func (j *JSON) Write(p []byte) (n int, err error) {
 		b := p[i]
 		if j.last == '\\' {
 			cp = append(cp, b)
-			j.last = b
+			// An escaped backslash doesn't escape the next character.
+			j.last = 0
 			continue
 		}
 		switch b {
