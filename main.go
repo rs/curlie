@@ -39,15 +39,19 @@ func main() {
 	if os.Getenv("NO_COLOR") != "" || setupWindowsConsole(stdoutFd) != nil {
 		scheme = formatter.ColorScheme{}
 	}
-	var stdout io.Writer = os.Stdout
-	var stderr io.Writer = os.Stderr
-	var stdin io.Reader = os.Stdin
+	os.Exit(run(os.Args, os.Stdin, os.Stdout, os.Stderr, term.IsTerminal(stdinFd), term.IsTerminal(stdoutFd), term.IsTerminal(stderrFd), scheme))
+}
+
+func run(argv []string, stdin io.Reader, rawStdout, rawStderr io.Writer, stdinIsTerm, stdoutIsTerm, stderrIsTerm bool, scheme formatter.ColorScheme) int {
 	input := &bytes.Buffer{}
 	var inputWriter io.Writer = input
-	opts := args.Parse(os.Args)
+	opts := args.Parse(argv)
 
-	verbose := opts.Has("verbose") || opts.Has("v")
-	quiet := opts.Has("silent") || opts.Has("s")
+	verbose := opts.Bool([]string{"v", "verbose"}, []string{"no-verbose"})
+	quiet := opts.Bool([]string{"s", "silent"}, []string{"no-silent"})
+	noBuffer := opts.Bool([]string{"N", "no-buffer"}, []string{"buffer"})
+	parallel := opts.Bool([]string{"Z", "parallel"}, []string{"no-parallel"})
+	followRedirects := opts.Bool([]string{"L", "location", "location-trusted"}, []string{"no-location", "no-location-trusted"})
 	pretty := opts.Remove("pretty")
 	opts.Remove("i")
 
@@ -59,13 +63,20 @@ func main() {
 		opts = append(opts, "-s", "-S")
 	}
 
-	opts = defaultMethodForName(os.Args[0], opts)
+	opts = defaultMethodForName(argv[0], opts)
 
-	if opts.Has("h") || opts.Has("help") {
-		stdout = &formatter.HelpAdapter{Out: stdout, CmdName: os.Args[0]}
+	isHelp := opts.Has("h") || opts.Has("help")
+	expectHeaders := !isHelp && !opts.Bool([]string{"V", "version"}, nil) && !opts.Bool([]string{"stderr"}, nil) && (verbose || ((pretty || stderrIsTerm) && !quiet))
+	bufferStdout := expectHeaders && !noBuffer && !parallel
+	outputSync := formatter.NewOutputSync(rawStdout, rawStderr, bufferStdout)
+	stdout := outputSync.Stdout()
+	stderr := outputSync.Stderr()
+
+	if isHelp {
+		stdout = &formatter.HelpAdapter{Out: stdout, CmdName: argv[0]}
 	} else {
 		isForm := opts.Has("F")
-		if pretty || term.IsTerminal(stdoutFd) {
+		if pretty || stdoutIsTerm {
 			inputWriter = &formatter.JSON{
 				Out:    inputWriter,
 				Scheme: scheme,
@@ -79,7 +90,7 @@ func main() {
 			// Filter out binary output.
 			stdout = &formatter.BinaryFilter{Out: stdout}
 		}
-		if pretty || term.IsTerminal(stderrFd) {
+		if pretty || stderrIsTerm {
 			// If stderr is not redirected, output headers.
 			if !quiet {
 				opts = append(opts, "-v")
@@ -95,7 +106,7 @@ func main() {
 			// If data is provided via -d, read it from there for the verbose mode.
 			// XXX handle the @filename case.
 			inputWriter.Write([]byte(data))
-		} else if !term.IsTerminal(stdinFd) {
+		} else if !stdinIsTerm {
 			// If something is piped in to the command, tell curl to use it as input.
 			opts = append(opts, "-d@-")
 			// Tee the stdin to the buffer used show the posted data in verbose mode.
@@ -114,31 +125,43 @@ func main() {
 	}
 	if opts.Has("curl") {
 		opts.Remove("curl")
-		fmt.Print("curl")
+		fmt.Fprint(rawStdout, "curl")
 		for _, opt := range opts {
 			if strings.IndexByte(opt, ' ') != -1 {
-				fmt.Printf(" %q", opt)
+				fmt.Fprintf(rawStdout, " %q", opt)
 			} else {
-				fmt.Printf(" %s", opt)
+				fmt.Fprintf(rawStdout, " %s", opt)
 			}
 		}
-		fmt.Println()
-		return
+		fmt.Fprintln(rawStdout)
+		return 0
 	}
 	cmd := exec.Command("curl", opts...)
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
-	cmd.Stderr = &formatter.HeaderCleaner{
-		Out:     stderr,
-		Verbose: verbose,
-		Post:    input,
+	cleaner := &formatter.HeaderCleaner{
+		Out:             stderr,
+		Verbose:         verbose,
+		Post:            input,
+		FollowRedirects: followRedirects,
 	}
-	if (opts.Has("I") || opts.Has("head")) && term.IsTerminal(stdoutFd) {
+	if bufferStdout {
+		cleaner.OnTransferStart = outputSync.Rearm
+		cleaner.OnHeadersStart = outputSync.MarkHeadersStarted
+		cleaner.OnHeadersDone = outputSync.Release
+	}
+	cmd.Stderr = cleaner
+	if (opts.Has("I") || opts.Has("head")) && stdoutIsTerm {
 		cmd.Stdout = io.Discard
 	}
 	status := 0
-	if err := cmd.Run(); err != nil {
-		switch err := err.(type) {
+	runErr := cmd.Run()
+	if err := outputSync.Flush(); err != nil && runErr == nil {
+		fmt.Fprintln(stderr, err)
+		status = 1
+	}
+	if runErr != nil {
+		switch err := runErr.(type) {
 		case *exec.ExitError:
 			if err.Stderr != nil {
 				fmt.Fprint(stderr, string(err.Stderr))
@@ -151,7 +174,7 @@ func main() {
 			status = 1
 		}
 	}
-	os.Exit(status)
+	return status
 }
 
 func headerSupplied(opts args.Opts, header string) bool {
