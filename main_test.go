@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -76,5 +78,57 @@ func TestHeaderSupplied(t *testing.T) {
 				t.Errorf("headerSupplied(%q, %q) = %t, want %t", tt.option, tt.value, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestWriteOutPreservesFormatting(t *testing.T) {
+	if os.Getenv("CURLIE_TEST_WRITE_OUT") == "1" {
+		os.Args = []string{
+			"curlie",
+			"--pretty",
+			"-s",
+			"-w", "size_request:  %{size_request}b\nsize_download: %{size_download}b\ntime_total:    %{time_total}s\n",
+			os.Getenv("CURLIE_TEST_URL"),
+		}
+		main()
+		return
+	}
+
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl not found in PATH")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestWriteOutPreservesFormatting$")
+	cmd.Env = append(os.Environ(),
+		"CURLIE_TEST_WRITE_OUT=1",
+		"CURLIE_TEST_URL="+srv.URL,
+		"NO_COLOR=1",
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("curlie failed: %v\nstdout: %s", err, out)
+	}
+
+	got := string(out)
+	if !strings.HasPrefix(got, "{\n    \"ok\": true\n}\n") {
+		t.Fatalf("expected pretty-printed JSON body, got %q", got)
+	}
+	for _, want := range []string{
+		"size_request:  ",
+		"size_download: 11b\n",
+		"time_total:    ",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("expected output to contain %q, got %q", want, got)
+		}
+	}
+	if !strings.HasSuffix(got, "s\n") {
+		t.Errorf("expected trailing newline after write-out output, got %q", got)
 	}
 }

@@ -111,3 +111,51 @@ func TestJSONDeeplyNestedOutputStaysBounded(t *testing.T) {
 		t.Errorf("output too large: %d bytes", out.Len())
 	}
 }
+
+func TestJSONPreservesTrailingNonJSONText(t *testing.T) {
+	const writeOut = "size_request:  100b\nsize_download: 191b\ntime_total:    0.226571s\n"
+	tests := []struct {
+		name   string
+		chunks []string
+		scheme ColorScheme
+		want   string
+	}{
+		{
+			name:   "separate chunks without color",
+			chunks: []string{`{"ok":true}`, writeOut},
+			want:   "{\n    \"ok\": true\n}\n" + writeOut,
+		},
+		{
+			name:   "single chunk with trailing newline",
+			chunks: []string{"{\"ok\":true}\n" + writeOut},
+			want:   "{\n    \"ok\": true\n}\n" + writeOut,
+		},
+		{
+			name:   "colored json leaves write-out uncolored",
+			chunks: []string{`{"ok":true}`, writeOut},
+			scheme: DefaultColorScheme,
+			want: "\x1b[37m{\n    \x1b[34m\"ok\"\x1b[37m: \x1b[35mtrue\n\x1b[37m}\n\x1b[0m" +
+				writeOut,
+		},
+		{
+			name:   "multiple json objects stay formatted",
+			chunks: []string{"{\"a\":1}\n{\"b\":2}\n"},
+			want:   "{\n    \"a\": 1\n}\n{\n    \"b\": 2\n}\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			writer := JSON{Out: &out, Scheme: tc.scheme}
+			for _, chunk := range tc.chunks {
+				if _, err := writer.Write([]byte(chunk)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := out.String(); got != tc.want {
+				t.Errorf("got  %q\nwant %q", got, tc.want)
+			}
+		})
+	}
+}
