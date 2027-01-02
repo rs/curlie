@@ -904,3 +904,277 @@ func TestRunSharedRedirectedStreamsStillStream(t *testing.T) {
 		})
 	}
 }
+
+func readHTTPRequest(conn net.Conn) error {
+	var req bytes.Buffer
+	buf := make([]byte, 4096)
+	for !bytes.Contains(req.Bytes(), []byte("\r\n\r\n")) {
+		n, err := conn.Read(buf)
+		if n > 0 {
+			req.Write(buf[:n])
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestRunParallelTransfersDoNotBlockBodyOnSlowHeaders(t *testing.T) {
+	requireCurl(t)
+
+	for _, tc := range []struct {
+		name string
+		flag string
+	}{
+		{name: "short_Z", flag: "-Z"},
+		{name: "long_parallel", flag: "--parallel"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lnA, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lnA.Close()
+
+			lnB, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lnB.Close()
+
+			bodyB := "B_START:" + strings.Repeat("b", 32*1024-len("B_START:")-len(":B_END")) + ":B_END"
+
+			bHeadersVisible := make(chan struct{})
+			aHeadersVisible := make(chan struct{})
+			releaseA := make(chan struct{})
+
+			var bHeadersOnce, aHeadersOnce, releaseOnce sync.Once
+			signalBHeaders := func() { bHeadersOnce.Do(func() { close(bHeadersVisible) }) }
+			signalAHeaders := func() { aHeadersOnce.Do(func() { close(aHeadersVisible) }) }
+			closeReleaseA := func() { releaseOnce.Do(func() { close(releaseA) }) }
+			defer func() {
+				signalBHeaders()
+				signalAHeaders()
+				closeReleaseA()
+			}()
+
+			errCh := make(chan error, 2)
+			var wg sync.WaitGroup
+			wg.Add(2)
+
+			go func() {
+				defer wg.Done()
+				conn, err := lnA.Accept()
+				if err != nil {
+					errCh <- fmt.Errorf("accept A: %w", err)
+					return
+				}
+				defer conn.Close()
+
+				if err := readHTTPRequest(conn); err != nil {
+					errCh <- fmt.Errorf("read A: %w", err)
+					return
+				}
+
+				select {
+				case <-bHeadersVisible:
+				case <-time.After(3 * time.Second):
+					errCh <- fmt.Errorf("timed out waiting for B headers before A started")
+					return
+				}
+
+				// Start A's header block and delay completion while B streams its body.
+				if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nX-Transfer: A\r\n"); err != nil {
+					errCh <- fmt.Errorf("write partial header A: %w", err)
+					return
+				}
+
+				select {
+				case <-releaseA:
+				case <-time.After(2 * time.Second):
+				}
+
+				_, _ = io.WriteString(conn, "Content-Type: text/plain\r\nContent-Length: 4\r\n\r\ndone")
+			}()
+
+			go func() {
+				defer wg.Done()
+				conn, err := lnB.Accept()
+				if err != nil {
+					errCh <- fmt.Errorf("accept B: %w", err)
+					return
+				}
+				defer conn.Close()
+
+				if err := readHTTPRequest(conn); err != nil {
+					errCh <- fmt.Errorf("read B: %w", err)
+					return
+				}
+
+				if _, err := fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Transfer: B\r\nContent-Length: %d\r\n\r\n", len(bodyB)); err != nil {
+					errCh <- fmt.Errorf("write headers B: %w", err)
+					return
+				}
+
+				select {
+				case <-aHeadersVisible:
+				case <-time.After(3 * time.Second):
+					errCh <- fmt.Errorf("timed out waiting for A partial headers before B body")
+					return
+				}
+
+				if _, err := io.WriteString(conn, bodyB); err != nil {
+					errCh <- fmt.Errorf("write body B: %w", err)
+					return
+				}
+			}()
+
+			pr, pw := io.Pipe()
+			defer pr.Close()
+
+			done := make(chan int, 1)
+			argv := []string{
+				"curlie", "-v", tc.flag,
+				"--url", "http://" + lnA.Addr().String() + "/a",
+				"--url", "http://" + lnB.Addr().String() + "/b",
+			}
+			go func() {
+				done <- run(
+					argv,
+					strings.NewReader(""),
+					pw, pw,
+					true, false, false,
+					formatter.ColorScheme{},
+				)
+				_ = pw.Close()
+			}()
+
+			type readChunk struct {
+				data string
+				err  error
+			}
+			chunks := make(chan readChunk, 32)
+			go func() {
+				buf := make([]byte, 4096)
+				for {
+					n, err := pr.Read(buf)
+					if n > 0 {
+						chunks <- readChunk{data: string(buf[:n])}
+					}
+					if err != nil {
+						chunks <- readChunk{err: err}
+						return
+					}
+				}
+			}()
+
+			var out strings.Builder
+			bBodyArrived := false
+			deadline := time.NewTimer(1 * time.Second)
+			defer deadline.Stop()
+
+		readLoop:
+			for {
+				select {
+				case ch := <-chunks:
+					if ch.data != "" {
+						out.WriteString(ch.data)
+						s := out.String()
+						if strings.Contains(s, "X-Transfer: B") {
+							signalBHeaders()
+						}
+						if strings.Contains(s, "X-Transfer: A") {
+							signalAHeaders()
+						}
+						if !bBodyArrived && strings.Contains(s, "B_START:") && strings.Contains(s, ":B_END") {
+							bBodyArrived = true
+							if !deadline.Stop() {
+								select {
+								case <-deadline.C:
+								default:
+								}
+							}
+							deadline.Reset(3 * time.Second)
+							closeReleaseA()
+						}
+					}
+					if ch.err == io.EOF {
+						break readLoop
+					}
+					if ch.err != nil {
+						t.Fatal(ch.err)
+					}
+				case <-deadline.C:
+					closeReleaseA()
+					if !bBodyArrived {
+						t.Fatalf("timed out waiting for B's 32 KiB body before A completed its headers; outLen=%d", out.Len())
+					}
+					t.Fatalf("timed out waiting for output EOF after B body arrived; outLen=%d", out.Len())
+				}
+			}
+
+			if !bBodyArrived {
+				t.Fatalf("B's 32 KiB body did not arrive before EOF; outLen=%d", out.Len())
+			}
+
+			select {
+			case status := <-done:
+				if status != 0 {
+					t.Fatalf("status = %d, output:\n%s", status, out.String())
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for run() to return")
+			}
+
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				t.Fatal(err)
+			}
+
+			got := out.String()
+			if !strings.Contains(got, bodyB) {
+				t.Fatalf("missing complete 32 KiB body B in output (len=%d)", len(got))
+			}
+			if !strings.Contains(got, "done") {
+				t.Fatalf("missing transfer A body in output (len=%d)", len(got))
+			}
+		})
+	}
+}
+
+func TestRunNegatedParallelKeepsHeadersBeforeBody(t *testing.T) {
+	requireCurl(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Negated-Parallel", "buffered")
+		_, _ = io.WriteString(w, `{"parallel":false}`)
+	}))
+	defer srv.Close()
+
+	for i := 0; i < 20; i++ {
+		var combined syncBuffer
+		status := run(
+			[]string{"curlie", "-v", "--parallel", "--no-parallel", srv.URL},
+			strings.NewReader(""),
+			&combined, &combined,
+			true, true, true,
+			formatter.DefaultColorScheme,
+		)
+		if status != 0 {
+			t.Fatalf("iter %d: status = %d, output:\n%s", i, status, combined.String())
+		}
+
+		stripped := ansiCSIRegexp.ReplaceAllString(combined.String(), "")
+		idxStatus := strings.Index(stripped, "HTTP/1.1 200 OK")
+		idxHdr := strings.Index(stripped, "X-Negated-Parallel: buffered")
+		idxBody := strings.Index(stripped, `"parallel": false`)
+		if idxStatus == -1 || idxHdr == -1 || idxBody == -1 {
+			t.Fatalf("iter %d: missing expected sections:\n%s", i, stripped)
+		}
+		if !(idxStatus < idxHdr && idxHdr < idxBody) {
+			t.Fatalf("iter %d: headers did not precede body with --parallel --no-parallel:\n%s", i, stripped)
+		}
+	}
+}

@@ -50,6 +50,7 @@ func run(argv []string, stdin io.Reader, rawStdout, rawStderr io.Writer, stdinIs
 	verbose := opts.Bool([]string{"v", "verbose"}, []string{"no-verbose"})
 	quiet := opts.Bool([]string{"s", "silent"}, []string{"no-silent"})
 	noBuffer := opts.Bool([]string{"N", "no-buffer"}, []string{"buffer"})
+	parallel := opts.Bool([]string{"Z", "parallel"}, []string{"no-parallel"})
 	followRedirects := opts.Bool([]string{"L", "location", "location-trusted"}, []string{"no-location", "no-location-trusted"})
 	pretty := opts.Remove("pretty")
 	opts.Remove("i")
@@ -66,7 +67,8 @@ func run(argv []string, stdin io.Reader, rawStdout, rawStderr io.Writer, stdinIs
 
 	isHelp := opts.Has("h") || opts.Has("help")
 	expectHeaders := !isHelp && !opts.Bool([]string{"V", "version"}, nil) && !opts.Bool([]string{"stderr"}, nil) && (verbose || ((pretty || stderrIsTerm) && !quiet))
-	outputSync := formatter.NewOutputSync(rawStdout, rawStderr, expectHeaders && !noBuffer)
+	bufferStdout := expectHeaders && !noBuffer && !parallel
+	outputSync := formatter.NewOutputSync(rawStdout, rawStderr, bufferStdout)
 	stdout := outputSync.Stdout()
 	stderr := outputSync.Stderr()
 
@@ -137,15 +139,18 @@ func run(argv []string, stdin io.Reader, rawStdout, rawStderr io.Writer, stdinIs
 	cmd := exec.Command("curl", opts...)
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
-	cmd.Stderr = &formatter.HeaderCleaner{
+	cleaner := &formatter.HeaderCleaner{
 		Out:             stderr,
 		Verbose:         verbose,
 		Post:            input,
 		FollowRedirects: followRedirects,
-		OnTransferStart: outputSync.Rearm,
-		OnHeadersStart:  outputSync.MarkHeadersStarted,
-		OnHeadersDone:   outputSync.Release,
 	}
+	if bufferStdout {
+		cleaner.OnTransferStart = outputSync.Rearm
+		cleaner.OnHeadersStart = outputSync.MarkHeadersStarted
+		cleaner.OnHeadersDone = outputSync.Release
+	}
+	cmd.Stderr = cleaner
 	if (opts.Has("I") || opts.Has("head")) && stdoutIsTerm {
 		cmd.Stdout = io.Discard
 	}

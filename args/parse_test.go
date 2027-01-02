@@ -89,6 +89,34 @@ func TestOptsBool(t *testing.T) {
 			off:  []string{"no-verbose"},
 			want: false,
 		},
+		{
+			name: "short_parallel",
+			argv: []string{"curlie", "-vZ", "example.com"},
+			on:   []string{"Z", "parallel"},
+			off:  []string{"no-parallel"},
+			want: true,
+		},
+		{
+			name: "parallel_then_no_parallel",
+			argv: []string{"curlie", "--parallel", "--no-parallel", "example.com"},
+			on:   []string{"Z", "parallel"},
+			off:  []string{"no-parallel"},
+			want: false,
+		},
+		{
+			name: "no_parallel_then_parallel",
+			argv: []string{"curlie", "--no-parallel", "--parallel", "example.com"},
+			on:   []string{"Z", "parallel"},
+			off:  []string{"no-parallel"},
+			want: true,
+		},
+		{
+			name: "parallel_aux_flags_alone_do_not_enable_parallel",
+			argv: []string{"curlie", "--parallel-immediate", "--parallel-max", "4", "example.com"},
+			on:   []string{"Z", "parallel"},
+			off:  []string{"no-parallel"},
+			want: false,
+		},
 	}
 
 	for _, tc := range tests {
